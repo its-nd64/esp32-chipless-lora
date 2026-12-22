@@ -871,7 +871,7 @@ constexpr unsigned kLoMask = 0x10;
 
 constexpr uint32_t kCap = 6144;
 constexpr uint32_t kScratchN = 1200;
-constexpr uint32_t kStageMax = 2048;
+constexpr uint32_t kStageMax = 512;
 constexpr uint32_t kBootBursts = 24;
 constexpr float kBootPMin = 5.0f;
 constexpr uint32_t kBootTrim = 2;
@@ -4707,8 +4707,8 @@ void setup() {
         Serial.println("rx init failed");
         return;
     }
-    if (!stageAlloc()) Serial.printf("dbg stage disabled free=%lu largest=%lu\n", (unsigned long)ESP.getFreeHeap(),
-                                     (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    if (!stageAlloc()) Serial.printf("dbg stage disabled free=%lu largest_internal=%lu\n", (unsigned long)ESP.getFreeHeap(),
+                                     (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     else Serial.printf("dbg stage ready max=%lu\n", (unsigned long)kStageMax);
     if (xTaskCreatePinnedToCore(decodeTask, "dec", kDecStack, nullptr, kDecPrio, &g_decTask, kDecCore) != pdPASS) {
         Serial.println("decode task failed");
