@@ -1661,9 +1661,11 @@ bool softHeader(lb::Header* h) {
     return true;
 }
 
-bool softDecode(int count, lb::Header* h, uint8_t* out) {
+bool softDecode(int count, const lb::Header& header, lb::Header* h, uint8_t* out) {
     static uint8_t nibs[560];
-    if (count < 8 || !softHeader(h) || !h->crc) return false;
+    if (count < 8 || !header.crc) return false;
+    *h = header;
+    h->corrected = 0;
     unsigned need = h->length * 2u + 4u;
     unsigned have = 0;
     int pos = 8;
@@ -3230,18 +3232,23 @@ bool dcDecode(const Job& jb, lb::Result* r) {
         int count = 0;
         int total = 8;
         bool header = false;
+        bool softHeaderOk = false;
+        int headerRatio = -1;
         lb::Header h = {};
         while (count < total && r->tdatUs + (float)count * T < tEnd) {
             dcSymbol(jb, r->tdatUs + (float)count * T, fc, &first, &hard[count], &ratio[count], g_llr[count]);
             count++;
             if (count == 8 && !header) {
-                header = g_soft && softHeader(&h);
-                for (float rt : kRatios) {
+                softHeaderOk = g_soft && softHeader(&h);
+                header = softHeaderOk;
+                for (unsigned ri = 0; ri < sizeof(kRatios) / sizeof(kRatios[0]); ri++) {
                     if (header) break;
+                    float rt = kRatios[ri];
                     uint8_t extra[8];
                     for (int i = 0; i < 8; i++) bad[i] = ratio[i] < rt ? 1 : 0;
                     if (lb::decodeHeader(hard, bad, 8, kSF, &h, extra)) {
                         header = true;
+                        headerRatio = (int)ri;
                         break;
                     }
                 }
@@ -3258,10 +3265,10 @@ bool dcDecode(const Job& jb, lb::Result* r) {
         r->headerOk = true;
         r->header = h;
         if (count < total) continue;
-        if (g_soft) {
+        if (g_soft && softHeaderOk) {
             lb::Header out = {};
             pt = pfNow();
-            bool sok = softDecode(count, &out, r->payload);
+            bool sok = softDecode(count, h, &out, r->payload);
             pfAdd(kPfSoft, &pt);
             if (sok) {
                 r->ok = true;
@@ -3277,7 +3284,9 @@ bool dcDecode(const Job& jb, lb::Result* r) {
             }
         }
         pt = pfNow();
-        for (float rt : kRatios) {
+        for (unsigned ri = 0; ri < sizeof(kRatios) / sizeof(kRatios[0]); ri++) {
+            if (headerRatio >= 0 && (int)ri < headerRatio) continue;
+            float rt = kRatios[ri];
             for (int i = 0; i < count; i++) bad[i] = ratio[i] < rt ? 1 : 0;
             lb::Header out = {};
             bool hok = false;
