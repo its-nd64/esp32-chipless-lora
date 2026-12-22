@@ -1,3 +1,4 @@
+#include <atomic>
 #include <Arduino.h>
 #include <math.h>
 #include <stdint.h>
@@ -871,7 +872,7 @@ constexpr unsigned kLoMask = 0x10;
 
 constexpr uint32_t kCap = 6144;
 constexpr uint32_t kScratchN = 1200;
-constexpr uint32_t kStageMax = 2048;
+constexpr uint32_t kStageMax = 512;
 constexpr uint32_t kBootBursts = 24;
 constexpr float kBootPMin = 5.0f;
 constexpr uint32_t kBootTrim = 2;
@@ -988,6 +989,8 @@ char g_expText[64];
 bool g_expSet = false;
 bool g_dumpNext = false;
 bool g_dumpAll = false;
+bool g_dumpRawNext = false;
+bool g_dumpRawAll = false;
 bool g_symTable = false;
 int g_manualGain = kManualGain;
 bool g_agcOn = true;
@@ -1661,9 +1664,11 @@ bool softHeader(lb::Header* h) {
     return true;
 }
 
-bool softDecode(int count, lb::Header* h, uint8_t* out) {
+bool softDecode(int count, const lb::Header& header, lb::Header* h, uint8_t* out) {
     static uint8_t nibs[560];
-    if (count < 8 || !softHeader(h) || !h->crc) return false;
+    if (count < 8 || !header.crc) return false;
+    *h = header;
+    h->corrected = 0;
     unsigned need = h->length * 2u + 4u;
     unsigned have = 0;
     int pos = 8;
@@ -2958,8 +2963,9 @@ inline void fft32(const float* inR, const float* inI, float* outR, float* outI) 
 
 __attribute__((optimize("O3"))) void IRAM_ATTR dcPart(const float* re, const float* im, int lo, int hi, int tw, float* er, float* ei, float* orr, float* oi) {
     float a = 0, b = 0, c = 0, d = 0;
+    uint32_t step = (uint32_t)tw & (kDcFft - 1);
+    uint32_t k = (uint32_t)(tw * lo) & (kDcFft - 1);
     for (int m = lo; m < hi; m++) {
-        uint32_t k = (uint32_t)(tw * m) & (kDcFft - 1);
         float pr = re[m] * g_dcWr[k] - im[m] * g_dcWi[k];
         float pi = re[m] * g_dcWi[k] + im[m] * g_dcWr[k];
         if (m & 1) {
@@ -2969,6 +2975,8 @@ __attribute__((optimize("O3"))) void IRAM_ATTR dcPart(const float* re, const flo
             a += pr;
             b += pi;
         }
+        k += step;
+        if (k >= kDcFft) k -= kDcFft;
     }
     *er = a;
     *ei = b;
@@ -3223,25 +3231,43 @@ bool dcDecode(const Job& jb, lb::Result* r) {
     }
     pfAdd(kPfPre, &pt);
     float tEnd = jb.b[jb.iqN - 1].t;
-    for (float nudge : kNudge) {
+    constexpr unsigned kNudgeCount = sizeof(kNudge) / sizeof(kNudge[0]);
+    int nudgeOrder[kNudgeCount] = {0, 1, 2};
+    for (unsigned pass = 0; pass < kNudgeCount; pass++) {
+        if (pass == 1) {
+            uint32_t retryPt = pfNow();
+            float scorePos = dcPreamble(jb, r->tsUs, r->fcHz + off + kNudge[1]);
+            float scoreNeg = dcPreamble(jb, r->tsUs, r->fcHz + off + kNudge[2]);
+            if (scoreNeg > scorePos) {
+                nudgeOrder[1] = 2;
+                nudgeOrder[2] = 1;
+            }
+            pfAdd(kPfPre, &retryPt);
+        }
+        float nudge = kNudge[nudgeOrder[pass]];
         g_pfPass++;
         float fc = r->fcHz + off + nudge;
         uint32_t first = 0;
         int count = 0;
         int total = 8;
         bool header = false;
+        bool softHeaderOk = false;
+        int headerRatio = -1;
         lb::Header h = {};
         while (count < total && r->tdatUs + (float)count * T < tEnd) {
             dcSymbol(jb, r->tdatUs + (float)count * T, fc, &first, &hard[count], &ratio[count], g_llr[count]);
             count++;
             if (count == 8 && !header) {
-                header = g_soft && softHeader(&h);
-                for (float rt : kRatios) {
+                softHeaderOk = g_soft && softHeader(&h);
+                header = softHeaderOk;
+                for (unsigned ri = 0; ri < sizeof(kRatios) / sizeof(kRatios[0]); ri++) {
                     if (header) break;
+                    float rt = kRatios[ri];
                     uint8_t extra[8];
                     for (int i = 0; i < 8; i++) bad[i] = ratio[i] < rt ? 1 : 0;
                     if (lb::decodeHeader(hard, bad, 8, kSF, &h, extra)) {
                         header = true;
+                        headerRatio = (int)ri;
                         break;
                     }
                 }
@@ -3258,10 +3284,10 @@ bool dcDecode(const Job& jb, lb::Result* r) {
         r->headerOk = true;
         r->header = h;
         if (count < total) continue;
-        if (g_soft) {
+        if (g_soft && softHeaderOk) {
             lb::Header out = {};
             pt = pfNow();
-            bool sok = softDecode(count, &out, r->payload);
+            bool sok = softDecode(count, h, &out, r->payload);
             pfAdd(kPfSoft, &pt);
             if (sok) {
                 r->ok = true;
@@ -3277,7 +3303,9 @@ bool dcDecode(const Job& jb, lb::Result* r) {
             }
         }
         pt = pfNow();
-        for (float rt : kRatios) {
+        for (unsigned ri = 0; ri < sizeof(kRatios) / sizeof(kRatios[0]); ri++) {
+            if (headerRatio >= 0 && (int)ri < headerRatio) continue;
+            float rt = kRatios[ri];
             for (int i = 0; i < count; i++) bad[i] = ratio[i] < rt ? 1 : 0;
             lb::Header out = {};
             bool hok = false;
@@ -3485,19 +3513,69 @@ __attribute__((optimize("O3"))) void IRAM_ATTR fineUp(const Job& jb, float w0, i
     }
 }
 
+typedef void (*ParFn)(void*, int);
+ParFn g_parFn = nullptr;
+void* g_parArg = nullptr;
+std::atomic<int> g_parState{0};
+volatile int g_par = 1;
+uint32_t g_parHelp = 0;
+uint32_t g_parSelf = 0;
+
+void parPoll() {
+    int want = 1;
+    if (!g_parState.compare_exchange_strong(want, 2)) return;
+    g_parFn(g_parArg, 1);
+    g_parState.store(0);
+}
+
+void parRun(ParFn fn, void* arg) {
+    if (!g_par) {
+        fn(arg, 0);
+        fn(arg, 1);
+        return;
+    }
+    g_parFn = fn;
+    g_parArg = arg;
+    g_parState.store(1);
+    fn(arg, 0);
+    int want = 1;
+    if (g_parState.compare_exchange_strong(want, 2)) {
+        fn(arg, 1);
+        g_parState.store(0);
+        g_parSelf++;
+        return;
+    }
+    while (g_parState.load() != 0) {
+    }
+    g_parHelp++;
+}
+
+struct CoarseArg {
+    const Job* jb;
+    float tau;
+    float fc;
+    float (*e)[4];
+};
+
+void coarseHalf(void* p, int half) {
+    const CoarseArg& a = *(const CoarseArg*)p;
+    const Job& jb = *a.jb;
+    uint32_t first = 0;
+    const int last = kCoarseHi - kCoarseLo;
+    for (int n = half; n < kWinN; n += 2) {
+        float w0 = (a.tau + (float)(n + kCoarseLo)) * kDcT;
+        first = firstBurst(jb, w0, first);
+        a.e[n][0] = n < last + (int)kPreamble ? corrWin(jb, w0, 0, false, a.fc, first) : 0.0f;
+        a.e[n][1] = n >= (int)kPreamble && n <= last + (int)kPreamble ? corrWin(jb, w0, kSync0, false, a.fc, first) : 0.0f;
+        a.e[n][2] = n >= (int)kPreamble + 1 && n <= last + (int)kPreamble + 1 ? corrWin(jb, w0, kSync1, false, a.fc, first) : 0.0f;
+        a.e[n][3] = n >= (int)kPreamble + 2 ? corrWin(jb, w0, 0, true, a.fc, first) : 0.0f;
+    }
+}
+
 void coarseSearch(const Job& jb, float tau, float fc, float* bestTs, float* best) {
     static float e[kWinN][4];
-    uint32_t first = 0;
-    for (int n = 0; n < kWinN; n++) {
-        int at = n + kCoarseLo;
-        float w0 = (tau + (float)at) * kDcT;
-        first = firstBurst(jb, w0, first);
-        int last = kCoarseHi - kCoarseLo;
-        e[n][0] = n < last + (int)kPreamble ? corrWin(jb, w0, 0, false, fc, first) : 0.0f;
-        e[n][1] = n >= (int)kPreamble && n <= last + (int)kPreamble ? corrWin(jb, w0, kSync0, false, fc, first) : 0.0f;
-        e[n][2] = n >= (int)kPreamble + 1 && n <= last + (int)kPreamble + 1 ? corrWin(jb, w0, kSync1, false, fc, first) : 0.0f;
-        e[n][3] = n >= (int)kPreamble + 2 ? corrWin(jb, w0, 0, true, fc, first) : 0.0f;
-    }
+    CoarseArg arg = {&jb, tau, fc, e};
+    parRun(coarseHalf, &arg);
     for (int k = 0; k <= kCoarseHi - kCoarseLo; k++) {
         float sc = 0;
         for (int j = 0; j < (int)kPreamble; j++) sc += e[k + j][0];
@@ -3509,28 +3587,43 @@ void coarseSearch(const Job& jb, float tau, float fc, float* bestTs, float* best
     }
 }
 
-void fineSearch(const Job& jb, float ts0, float fc0, float* bestTs, float* bestFc, float* best) {
-    float sc[2 * kFineF + 1][2 * kFineT + 1] = {};
+struct FineArg {
+    const Job* jb;
+    float ts0;
+    float fc0;
+    float (*sc)[2 * kFineT + 1];
+};
+
+void fineHalf(void* p, int half) {
+    const FineArg& a = *(const FineArg*)p;
+    const Job& jb = *a.jb;
     const float shift = (float)kBwHz / kDcT;
     uint32_t first = 0;
     for (int j = 0; j < kPreWin; j++) {
-        float w0 = ts0 + (float)j * kDcT;
+        float w0 = a.ts0 + (float)j * kDcT;
         first = firstBurst(jb, w0 - kFineDt * (float)kFineT, first);
         int fIt[2 * kFineT + 1];
         if (j >= (int)kPreamble + 2)
             for (int it = -kFineT; it <= kFineT; it++) fIt[it + kFineT] = firstBurst(jb, w0 + kFineDt * (float)it, first);
-        for (int ie = -kFineF; ie <= kFineF; ie++) {
-            float base = fc0 + kFineDf * (float)ie;
+        for (int ie = -kFineF + half; ie <= kFineF; ie += 2) {
+            float base = a.fc0 + kFineDf * (float)ie;
             if (j < (int)kPreamble + 2) {
-                fineUp(jb, w0, preSym(j), base, first, sc[ie + kFineF]);
+                fineUp(jb, w0, preSym(j), base, first, a.sc[ie + kFineF]);
                 continue;
             }
             for (int it = -kFineT; it <= kFineT; it++) {
                 float dt = kFineDt * (float)it;
-                sc[ie + kFineF][it + kFineT] += corrWin(jb, w0 + dt, 0, true, base + dt * shift, fIt[it + kFineT]);
+                a.sc[ie + kFineF][it + kFineT] += corrWin(jb, w0 + dt, 0, true, base + dt * shift, fIt[it + kFineT]);
             }
         }
     }
+}
+
+void fineSearch(const Job& jb, float ts0, float fc0, float* bestTs, float* bestFc, float* best) {
+    float sc[2 * kFineF + 1][2 * kFineT + 1] = {};
+    const float shift = (float)kBwHz / kDcT;
+    FineArg arg = {&jb, ts0, fc0, sc};
+    parRun(fineHalf, &arg);
     for (int it = -kFineT; it <= kFineT; it++) {
         for (int ie = -kFineF; ie <= kFineF; ie++) {
             float v = sc[ie + kFineF][it + kFineT];
@@ -3597,10 +3690,29 @@ bool corrSync(const Job& jb, lb::Result* r) {
 
 void pfPrint() {
     float k = 1.0f / ((float)g_cpuMHz * 1000.0f);
-    Serial.printf("prof det=%.2f coarse=%.2f fine=%.2f pre=%.2f mix=%.2f fft=%.2f cand=%.2f llr=%.2f soft=%.2f hard=%.2f pass=%lu sym=%lu burst=%lu\n",
+    Serial.printf("prof det=%.2f coarse=%.2f fine=%.2f pre=%.2f mix=%.2f fft=%.2f cand=%.2f llr=%.2f soft=%.2f hard=%.2f pass=%lu sym=%lu burst=%lu stage=%lu help=%lu self=%lu\n",
                   g_pf[kPfDet] * k, g_pf[kPfCoarse] * k, g_pf[kPfFine] * k, g_pf[kPfPre] * k, g_pf[kPfMix] * k, g_pf[kPfFft] * k,
                   g_pf[kPfCand] * k, g_pf[kPfLlr] * k, g_pf[kPfSoft] * k, g_pf[kPfHard] * k,
-                  (unsigned long)g_pfPass, (unsigned long)g_pfSym, (unsigned long)g_pfBurst);
+                  (unsigned long)g_pfPass, (unsigned long)g_pfSym, (unsigned long)g_pfBurst, (unsigned long)g_stageN, (unsigned long)g_parHelp, (unsigned long)g_parSelf);
+}
+
+void dumpRawFrame(const Job& jb) {
+    float gdb = (float)jb.gain * 10.0f * log10f(kAgcStepRatio);
+    float rssi = jb.ps > 0.0f ? 10.0f * log10f(jb.ps) - gdb + kRssiOffsetDb : -999.0f;
+    float snr = jb.pn > 0.0f && jb.ps - jb.pn > 0.0f ? 10.0f * log10f((jb.ps - jb.pn) / jb.pn) : -99.0f;
+    const IqRec* iq = jobIq(jb);
+    Serial.printf("RAW_BEGIN id=%lu n=%lu iqN=%lu ok=%d header=%d pass=%lu rssi=%.9g snr=%.9g gain=%d fc=%.9g stage=%lu ts=%.9g\n",
+                  (unsigned long)jb.frameId, (unsigned long)jb.n, (unsigned long)jb.iqN, (int)g_res->ok,
+                  (int)g_res->headerOk, (unsigned long)g_pfPass, (double)rssi, (double)snr, jb.gain,
+                  (double)g_res->fcHz, (unsigned long)g_stageN, (double)g_res->tsUs);
+    for (uint32_t i = 0; i < jb.n; i++)
+        Serial.printf("B,%lu,%.9g,%.9g,%.9g\n", (unsigned long)i, (double)jb.b[i].t, (double)jb.b[i].f, (double)jb.b[i].p);
+    for (uint32_t i = 0; i < jb.iqN; i++) {
+        Serial.printf("Q,%lu,%.9g,", (unsigned long)i, (double)iq[i].scale);
+        for (uint32_t j = 0; j < 2 * kGroups; j++) Serial.printf("%02x", (unsigned)(uint8_t)iq[i].v[j]);
+        Serial.println();
+    }
+    Serial.println("RAW_END");
 }
 
 bool runDecoders(const Job& jb, float* syncMs, float* dcMs) {
@@ -3817,6 +3929,10 @@ void decodeJob(const Job& jb) {
     if (g_dumpNext || g_dumpAll) {
         g_dumpNext = false;
         dumpBursts(jb.b, n);
+    }
+    if (g_dumpRawNext || g_dumpRawAll) {
+        g_dumpRawNext = false;
+        dumpRawFrame(jb);
     }
 }
 
@@ -4512,6 +4628,14 @@ void handleCmd(char* s) {
         Serial.printf("dbg cmd detms=%.0f\n", g_detMs);
         return;
     }
+    if (!strncmp(s, "par ", 4)) {
+        g_par = atoi(s + 4) != 0;
+        g_parHelp = 0;
+        g_parSelf = 0;
+        zeroStats();
+        Serial.printf("dbg cmd par=%d\n", g_par);
+        return;
+    }
     if (!strncmp(s, "asm ", 4)) {
         int mode = atoi(s + 4);
         g_fftMode = mode < 0 || mode > 3 ? 1 : mode;
@@ -4645,6 +4769,12 @@ void handleCmd(char* s) {
     } else if (!strcmp(s, "expoff")) {
         g_expSet = false;
         Serial.println("dbg cmd expoff");
+    } else if (!strcmp(s, "x")) {
+        g_dumpRawNext = true;
+        Serial.println("dbg cmd dump raw next frame");
+    } else if (!strcmp(s, "X")) {
+        g_dumpRawAll = !g_dumpRawAll;
+        Serial.printf("dbg cmd dump_raw_all=%d\n", (int)g_dumpRawAll);
     } else if (!strcmp(s, "d")) {
         g_dumpNext = true;
         Serial.println("dbg cmd dump next frame");
@@ -4681,6 +4811,9 @@ void setup() {
     g_cpuMHz = getCpuFrequencyMhz();
     Serial.printf("dbg boot reset_reason=%d cpu_mhz=%lu heap=%lu\n", (int)esp_reset_reason(), (unsigned long)g_cpuMHz,
                   (unsigned long)ESP.getFreeHeap());
+    if (!stageAlloc()) Serial.printf("dbg stage disabled free=%lu largest_internal=%lu\n", (unsigned long)ESP.getFreeHeap(),
+                                     (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    else Serial.printf("dbg stage ready max=%lu\n", (unsigned long)kStageMax);
     for (uint32_t r = 0; r < kDec; r++) {
         float th = 2.0f * (float)M_PI * (float)r / (float)kMixN;
         g_ec[r] = cosf(th);
@@ -4707,8 +4840,6 @@ void setup() {
         Serial.println("rx init failed");
         return;
     }
-    if (!stageAlloc()) Serial.printf("dbg stage disabled free=%lu largest=%lu\n", (unsigned long)ESP.getFreeHeap(),
-                                     (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     if (xTaskCreatePinnedToCore(decodeTask, "dec", kDecStack, nullptr, kDecPrio, &g_decTask, kDecCore) != pdPASS) {
         Serial.println("decode task failed");
         return;
@@ -4746,6 +4877,7 @@ void capTest(uint32_t n, uint32_t rb) {
 }
 
 void loop() {
+    parPoll();
     if (!g_ready) {
         delay(1000);
         return;
