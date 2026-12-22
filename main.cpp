@@ -3597,10 +3597,10 @@ bool corrSync(const Job& jb, lb::Result* r) {
 
 void pfPrint() {
     float k = 1.0f / ((float)g_cpuMHz * 1000.0f);
-    Serial.printf("prof det=%.2f coarse=%.2f fine=%.2f pre=%.2f mix=%.2f fft=%.2f cand=%.2f llr=%.2f soft=%.2f hard=%.2f pass=%lu sym=%lu burst=%lu\n",
+    Serial.printf("prof det=%.2f coarse=%.2f fine=%.2f pre=%.2f mix=%.2f fft=%.2f cand=%.2f llr=%.2f soft=%.2f hard=%.2f pass=%lu sym=%lu burst=%lu stage=%lu\n",
                   g_pf[kPfDet] * k, g_pf[kPfCoarse] * k, g_pf[kPfFine] * k, g_pf[kPfPre] * k, g_pf[kPfMix] * k, g_pf[kPfFft] * k,
                   g_pf[kPfCand] * k, g_pf[kPfLlr] * k, g_pf[kPfSoft] * k, g_pf[kPfHard] * k,
-                  (unsigned long)g_pfPass, (unsigned long)g_pfSym, (unsigned long)g_pfBurst);
+                  (unsigned long)g_pfPass, (unsigned long)g_pfSym, (unsigned long)g_pfBurst, (unsigned long)g_stageN);
 }
 
 bool runDecoders(const Job& jb, float* syncMs, float* dcMs) {
@@ -4709,6 +4709,7 @@ void setup() {
     }
     if (!stageAlloc()) Serial.printf("dbg stage disabled free=%lu largest=%lu\n", (unsigned long)ESP.getFreeHeap(),
                                      (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    else Serial.printf("dbg stage ready max=%lu\n", (unsigned long)kStageMax);
     if (xTaskCreatePinnedToCore(decodeTask, "dec", kDecStack, nullptr, kDecPrio, &g_decTask, kDecCore) != pdPASS) {
         Serial.println("decode task failed");
         return;
