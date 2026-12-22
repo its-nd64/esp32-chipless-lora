@@ -4681,6 +4681,9 @@ void setup() {
     g_cpuMHz = getCpuFrequencyMhz();
     Serial.printf("dbg boot reset_reason=%d cpu_mhz=%lu heap=%lu\n", (int)esp_reset_reason(), (unsigned long)g_cpuMHz,
                   (unsigned long)ESP.getFreeHeap());
+    if (!stageAlloc()) Serial.printf("dbg stage disabled free=%lu largest_internal=%lu\n", (unsigned long)ESP.getFreeHeap(),
+                                     (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    else Serial.printf("dbg stage ready max=%lu\n", (unsigned long)kStageMax);
     for (uint32_t r = 0; r < kDec; r++) {
         float th = 2.0f * (float)M_PI * (float)r / (float)kMixN;
         g_ec[r] = cosf(th);
@@ -4707,9 +4710,6 @@ void setup() {
         Serial.println("rx init failed");
         return;
     }
-    if (!stageAlloc()) Serial.printf("dbg stage disabled free=%lu largest_internal=%lu\n", (unsigned long)ESP.getFreeHeap(),
-                                     (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-    else Serial.printf("dbg stage ready max=%lu\n", (unsigned long)kStageMax);
     if (xTaskCreatePinnedToCore(decodeTask, "dec", kDecStack, nullptr, kDecPrio, &g_decTask, kDecCore) != pdPASS) {
         Serial.println("decode task failed");
         return;
