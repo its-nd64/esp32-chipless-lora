@@ -1,3 +1,4 @@
+#include <atomic>
 #include <Arduino.h>
 #include <math.h>
 #include <stdint.h>
@@ -3512,19 +3513,69 @@ __attribute__((optimize("O3"))) void IRAM_ATTR fineUp(const Job& jb, float w0, i
     }
 }
 
+typedef void (*ParFn)(void*, int);
+ParFn g_parFn = nullptr;
+void* g_parArg = nullptr;
+std::atomic<int> g_parState{0};
+volatile int g_par = 1;
+uint32_t g_parHelp = 0;
+uint32_t g_parSelf = 0;
+
+void parPoll() {
+    int want = 1;
+    if (!g_parState.compare_exchange_strong(want, 2)) return;
+    g_parFn(g_parArg, 1);
+    g_parState.store(0);
+}
+
+void parRun(ParFn fn, void* arg) {
+    if (!g_par) {
+        fn(arg, 0);
+        fn(arg, 1);
+        return;
+    }
+    g_parFn = fn;
+    g_parArg = arg;
+    g_parState.store(1);
+    fn(arg, 0);
+    int want = 1;
+    if (g_parState.compare_exchange_strong(want, 2)) {
+        fn(arg, 1);
+        g_parState.store(0);
+        g_parSelf++;
+        return;
+    }
+    while (g_parState.load() != 0) {
+    }
+    g_parHelp++;
+}
+
+struct CoarseArg {
+    const Job* jb;
+    float tau;
+    float fc;
+    float (*e)[4];
+};
+
+void coarseHalf(void* p, int half) {
+    const CoarseArg& a = *(const CoarseArg*)p;
+    const Job& jb = *a.jb;
+    uint32_t first = 0;
+    const int last = kCoarseHi - kCoarseLo;
+    for (int n = half; n < kWinN; n += 2) {
+        float w0 = (a.tau + (float)(n + kCoarseLo)) * kDcT;
+        first = firstBurst(jb, w0, first);
+        a.e[n][0] = n < last + (int)kPreamble ? corrWin(jb, w0, 0, false, a.fc, first) : 0.0f;
+        a.e[n][1] = n >= (int)kPreamble && n <= last + (int)kPreamble ? corrWin(jb, w0, kSync0, false, a.fc, first) : 0.0f;
+        a.e[n][2] = n >= (int)kPreamble + 1 && n <= last + (int)kPreamble + 1 ? corrWin(jb, w0, kSync1, false, a.fc, first) : 0.0f;
+        a.e[n][3] = n >= (int)kPreamble + 2 ? corrWin(jb, w0, 0, true, a.fc, first) : 0.0f;
+    }
+}
+
 void coarseSearch(const Job& jb, float tau, float fc, float* bestTs, float* best) {
     static float e[kWinN][4];
-    uint32_t first = 0;
-    for (int n = 0; n < kWinN; n++) {
-        int at = n + kCoarseLo;
-        float w0 = (tau + (float)at) * kDcT;
-        first = firstBurst(jb, w0, first);
-        int last = kCoarseHi - kCoarseLo;
-        e[n][0] = n < last + (int)kPreamble ? corrWin(jb, w0, 0, false, fc, first) : 0.0f;
-        e[n][1] = n >= (int)kPreamble && n <= last + (int)kPreamble ? corrWin(jb, w0, kSync0, false, fc, first) : 0.0f;
-        e[n][2] = n >= (int)kPreamble + 1 && n <= last + (int)kPreamble + 1 ? corrWin(jb, w0, kSync1, false, fc, first) : 0.0f;
-        e[n][3] = n >= (int)kPreamble + 2 ? corrWin(jb, w0, 0, true, fc, first) : 0.0f;
-    }
+    CoarseArg arg = {&jb, tau, fc, e};
+    parRun(coarseHalf, &arg);
     for (int k = 0; k <= kCoarseHi - kCoarseLo; k++) {
         float sc = 0;
         for (int j = 0; j < (int)kPreamble; j++) sc += e[k + j][0];
@@ -3536,28 +3587,43 @@ void coarseSearch(const Job& jb, float tau, float fc, float* bestTs, float* best
     }
 }
 
-void fineSearch(const Job& jb, float ts0, float fc0, float* bestTs, float* bestFc, float* best) {
-    float sc[2 * kFineF + 1][2 * kFineT + 1] = {};
+struct FineArg {
+    const Job* jb;
+    float ts0;
+    float fc0;
+    float (*sc)[2 * kFineT + 1];
+};
+
+void fineHalf(void* p, int half) {
+    const FineArg& a = *(const FineArg*)p;
+    const Job& jb = *a.jb;
     const float shift = (float)kBwHz / kDcT;
     uint32_t first = 0;
     for (int j = 0; j < kPreWin; j++) {
-        float w0 = ts0 + (float)j * kDcT;
+        float w0 = a.ts0 + (float)j * kDcT;
         first = firstBurst(jb, w0 - kFineDt * (float)kFineT, first);
         int fIt[2 * kFineT + 1];
         if (j >= (int)kPreamble + 2)
             for (int it = -kFineT; it <= kFineT; it++) fIt[it + kFineT] = firstBurst(jb, w0 + kFineDt * (float)it, first);
-        for (int ie = -kFineF; ie <= kFineF; ie++) {
-            float base = fc0 + kFineDf * (float)ie;
+        for (int ie = -kFineF + half; ie <= kFineF; ie += 2) {
+            float base = a.fc0 + kFineDf * (float)ie;
             if (j < (int)kPreamble + 2) {
-                fineUp(jb, w0, preSym(j), base, first, sc[ie + kFineF]);
+                fineUp(jb, w0, preSym(j), base, first, a.sc[ie + kFineF]);
                 continue;
             }
             for (int it = -kFineT; it <= kFineT; it++) {
                 float dt = kFineDt * (float)it;
-                sc[ie + kFineF][it + kFineT] += corrWin(jb, w0 + dt, 0, true, base + dt * shift, fIt[it + kFineT]);
+                a.sc[ie + kFineF][it + kFineT] += corrWin(jb, w0 + dt, 0, true, base + dt * shift, fIt[it + kFineT]);
             }
         }
     }
+}
+
+void fineSearch(const Job& jb, float ts0, float fc0, float* bestTs, float* bestFc, float* best) {
+    float sc[2 * kFineF + 1][2 * kFineT + 1] = {};
+    const float shift = (float)kBwHz / kDcT;
+    FineArg arg = {&jb, ts0, fc0, sc};
+    parRun(fineHalf, &arg);
     for (int it = -kFineT; it <= kFineT; it++) {
         for (int ie = -kFineF; ie <= kFineF; ie++) {
             float v = sc[ie + kFineF][it + kFineT];
@@ -3624,10 +3690,10 @@ bool corrSync(const Job& jb, lb::Result* r) {
 
 void pfPrint() {
     float k = 1.0f / ((float)g_cpuMHz * 1000.0f);
-    Serial.printf("prof det=%.2f coarse=%.2f fine=%.2f pre=%.2f mix=%.2f fft=%.2f cand=%.2f llr=%.2f soft=%.2f hard=%.2f pass=%lu sym=%lu burst=%lu stage=%lu\n",
+    Serial.printf("prof det=%.2f coarse=%.2f fine=%.2f pre=%.2f mix=%.2f fft=%.2f cand=%.2f llr=%.2f soft=%.2f hard=%.2f pass=%lu sym=%lu burst=%lu stage=%lu help=%lu self=%lu\n",
                   g_pf[kPfDet] * k, g_pf[kPfCoarse] * k, g_pf[kPfFine] * k, g_pf[kPfPre] * k, g_pf[kPfMix] * k, g_pf[kPfFft] * k,
                   g_pf[kPfCand] * k, g_pf[kPfLlr] * k, g_pf[kPfSoft] * k, g_pf[kPfHard] * k,
-                  (unsigned long)g_pfPass, (unsigned long)g_pfSym, (unsigned long)g_pfBurst, (unsigned long)g_stageN);
+                  (unsigned long)g_pfPass, (unsigned long)g_pfSym, (unsigned long)g_pfBurst, (unsigned long)g_stageN, (unsigned long)g_parHelp, (unsigned long)g_parSelf);
 }
 
 void dumpRawFrame(const Job& jb) {
@@ -4562,6 +4628,14 @@ void handleCmd(char* s) {
         Serial.printf("dbg cmd detms=%.0f\n", g_detMs);
         return;
     }
+    if (!strncmp(s, "par ", 4)) {
+        g_par = atoi(s + 4) != 0;
+        g_parHelp = 0;
+        g_parSelf = 0;
+        zeroStats();
+        Serial.printf("dbg cmd par=%d\n", g_par);
+        return;
+    }
     if (!strncmp(s, "asm ", 4)) {
         int mode = atoi(s + 4);
         g_fftMode = mode < 0 || mode > 3 ? 1 : mode;
@@ -4803,6 +4877,7 @@ void capTest(uint32_t n, uint32_t rb) {
 }
 
 void loop() {
+    parPoll();
     if (!g_ready) {
         delay(1000);
         return;
