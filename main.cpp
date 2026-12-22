@@ -2960,8 +2960,9 @@ inline void fft32(const float* inR, const float* inI, float* outR, float* outI) 
 
 __attribute__((optimize("O3"))) void IRAM_ATTR dcPart(const float* re, const float* im, int lo, int hi, int tw, float* er, float* ei, float* orr, float* oi) {
     float a = 0, b = 0, c = 0, d = 0;
+    uint32_t step = (uint32_t)tw & (kDcFft - 1);
+    uint32_t k = (uint32_t)(tw * lo) & (kDcFft - 1);
     for (int m = lo; m < hi; m++) {
-        uint32_t k = (uint32_t)(tw * m) & (kDcFft - 1);
         float pr = re[m] * g_dcWr[k] - im[m] * g_dcWi[k];
         float pi = re[m] * g_dcWi[k] + im[m] * g_dcWr[k];
         if (m & 1) {
@@ -2971,6 +2972,8 @@ __attribute__((optimize("O3"))) void IRAM_ATTR dcPart(const float* re, const flo
             a += pr;
             b += pi;
         }
+        k += step;
+        if (k >= kDcFft) k -= kDcFft;
     }
     *er = a;
     *ei = b;
@@ -3225,7 +3228,20 @@ bool dcDecode(const Job& jb, lb::Result* r) {
     }
     pfAdd(kPfPre, &pt);
     float tEnd = jb.b[jb.iqN - 1].t;
-    for (float nudge : kNudge) {
+    constexpr unsigned kNudgeCount = sizeof(kNudge) / sizeof(kNudge[0]);
+    int nudgeOrder[kNudgeCount] = {0, 1, 2};
+    for (unsigned pass = 0; pass < kNudgeCount; pass++) {
+        if (pass == 1) {
+            uint32_t retryPt = pfNow();
+            float scorePos = dcPreamble(jb, r->tsUs, r->fcHz + off + kNudge[1]);
+            float scoreNeg = dcPreamble(jb, r->tsUs, r->fcHz + off + kNudge[2]);
+            if (scoreNeg > scorePos) {
+                nudgeOrder[1] = 2;
+                nudgeOrder[2] = 1;
+            }
+            pfAdd(kPfPre, &retryPt);
+        }
+        float nudge = kNudge[nudgeOrder[pass]];
         g_pfPass++;
         float fc = r->fcHz + off + nudge;
         uint32_t first = 0;
