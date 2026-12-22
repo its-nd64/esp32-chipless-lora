@@ -988,6 +988,8 @@ char g_expText[64];
 bool g_expSet = false;
 bool g_dumpNext = false;
 bool g_dumpAll = false;
+bool g_dumpRawNext = false;
+bool g_dumpRawAll = false;
 bool g_symTable = false;
 int g_manualGain = kManualGain;
 bool g_agcOn = true;
@@ -3628,6 +3630,25 @@ void pfPrint() {
                   (unsigned long)g_pfPass, (unsigned long)g_pfSym, (unsigned long)g_pfBurst, (unsigned long)g_stageN);
 }
 
+void dumpRawFrame(const Job& jb) {
+    float gdb = (float)jb.gain * 10.0f * log10f(kAgcStepRatio);
+    float rssi = jb.ps > 0.0f ? 10.0f * log10f(jb.ps) - gdb + kRssiOffsetDb : -999.0f;
+    float snr = jb.pn > 0.0f && jb.ps - jb.pn > 0.0f ? 10.0f * log10f((jb.ps - jb.pn) / jb.pn) : -99.0f;
+    const IqRec* iq = jobIq(jb);
+    Serial.printf("RAW_BEGIN id=%lu n=%lu iqN=%lu ok=%d header=%d pass=%lu rssi=%.9g snr=%.9g gain=%d fc=%.9g stage=%lu ts=%.9g\n",
+                  (unsigned long)jb.frameId, (unsigned long)jb.n, (unsigned long)jb.iqN, (int)g_res->ok,
+                  (int)g_res->headerOk, (unsigned long)g_pfPass, (double)rssi, (double)snr, jb.gain,
+                  (double)g_res->fcHz, (unsigned long)g_stageN, (double)g_res->tsUs);
+    for (uint32_t i = 0; i < jb.n; i++)
+        Serial.printf("B,%lu,%.9g,%.9g,%.9g\n", (unsigned long)i, (double)jb.b[i].t, (double)jb.b[i].f, (double)jb.b[i].p);
+    for (uint32_t i = 0; i < jb.iqN; i++) {
+        Serial.printf("Q,%lu,%.9g,", (unsigned long)i, (double)iq[i].scale);
+        for (uint32_t j = 0; j < 2 * kGroups; j++) Serial.printf("%02x", (unsigned)(uint8_t)iq[i].v[j]);
+        Serial.println();
+    }
+    Serial.println("RAW_END");
+}
+
 bool runDecoders(const Job& jb, float* syncMs, float* dcMs) {
     int n = (int)jb.n;
     bool oldOk = false;
@@ -3842,6 +3863,10 @@ void decodeJob(const Job& jb) {
     if (g_dumpNext || g_dumpAll) {
         g_dumpNext = false;
         dumpBursts(jb.b, n);
+    }
+    if (g_dumpRawNext || g_dumpRawAll) {
+        g_dumpRawNext = false;
+        dumpRawFrame(jb);
     }
 }
 
@@ -4670,6 +4695,12 @@ void handleCmd(char* s) {
     } else if (!strcmp(s, "expoff")) {
         g_expSet = false;
         Serial.println("dbg cmd expoff");
+    } else if (!strcmp(s, "x")) {
+        g_dumpRawNext = true;
+        Serial.println("dbg cmd dump raw next frame");
+    } else if (!strcmp(s, "X")) {
+        g_dumpRawAll = !g_dumpRawAll;
+        Serial.printf("dbg cmd dump_raw_all=%d\n", (int)g_dumpRawAll);
     } else if (!strcmp(s, "d")) {
         g_dumpNext = true;
         Serial.println("dbg cmd dump next frame");
