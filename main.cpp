@@ -3229,8 +3229,10 @@ bool dcDecode(const Job& jb, lb::Result* r) {
     pfAdd(kPfPre, &pt);
     float tEnd = jb.b[jb.iqN - 1].t;
     constexpr unsigned kNudgeCount = sizeof(kNudge) / sizeof(kNudge[0]);
+    constexpr float kRetryScoreRatio = 0.90f;
     int nudgeOrder[kNudgeCount] = {0, 1, 2};
-    for (unsigned pass = 0; pass < kNudgeCount; pass++) {
+    unsigned nudgePasses = kNudgeCount;
+    for (unsigned pass = 0; pass < nudgePasses; pass++) {
         if (pass == 1) {
             uint32_t retryPt = pfNow();
             float scorePos = dcPreamble(jb, r->tsUs, r->fcHz + off + kNudge[1]);
@@ -3239,6 +3241,9 @@ bool dcDecode(const Job& jb, lb::Result* r) {
                 nudgeOrder[1] = 2;
                 nudgeOrder[2] = 1;
             }
+            float bestScore = scoreNeg > scorePos ? scoreNeg : scorePos;
+            float otherScore = scoreNeg > scorePos ? scorePos : scoreNeg;
+            if (bestScore > 0.0f && otherScore < bestScore * kRetryScoreRatio) nudgePasses = 2;
             pfAdd(kPfPre, &retryPt);
         }
         float nudge = kNudge[nudgeOrder[pass]];
