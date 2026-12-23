@@ -1,98 +1,19 @@
 #include <Arduino.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include <stdlib.h>
-#include <stdio.h>
-#include <ctype.h>
-#include <sys/lock.h>
 #include "esp_attr.h"
 #include "esp_cpu.h"
-#include "esp_err.h"
-#include "esp_event.h"
 #include "esp_heap_caps.h"
-#include "esp_private/phy.h"
-#include "esp_rom_sys.h"
+#include "esp_phy_init.h"
 #include "esp_system.h"
-#include "esp_wifi.h"
-#include "heap_memory_layout.h"
-#include "nvs_flash.h"
-#include "soc/dport_access.h"
-#include "soc/dport_reg.h"
-#include "soc/rtc.h"
-#include "soc/soc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include <stddef.h>
+#include "soc/soc.h"
+#include "soc/timer_group_reg.h"
 
 namespace lb {
-
-inline bool burstModel = true;
-
-constexpr int kMaxSym = 840;
-
-struct Burst {
-    float t;
-    float f;
-    float p;
-};
-
-struct Params {
-    uint8_t sf;
-    float bwHz;
-    uint8_t preamble;
-    uint8_t sync0;
-    uint8_t sync1;
-    bool ldro;
-    float tsLo;
-    float tsHi;
-    float burstUs;
-    float decHz;
-};
-
-struct Header {
-    uint8_t length;
-    uint8_t cr;
-    bool crc;
-    uint8_t corrected;
-};
-
-struct Result {
-    bool ok;
-    bool headerOk;
-    float fcHz;
-    float tsUs;
-    int symbolCount;
-    uint16_t symbols[kMaxSym];
-    Header header;
-    uint8_t payload[255];
-    float thr;
-    int firstIdx;
-    float tdUs;
-    float tdatUs;
-    float syncCost0;
-    float syncCost;
-    float fcMedian;
-    int fcCnt;
-    int fcM;
-    float resSlope;
-    float resIcpt;
-    int resN;
-    uint16_t segN[13];
-    float segMean[13];
-    float segRms[13];
-    uint8_t symBad[kMaxSym];
-    float usedRatio;
-};
-
-inline bool symIsBad(const Result* r, int i) { return r->symBad[i] != 0; }
-
-inline int eraCount(const Result* r) {
-    int c = 0;
-    for (int i = 0; i < r->symbolCount; i++)
-        if (symIsBad(r, i)) c++;
-    return c;
-}
 
 inline unsigned bitOf(unsigned x, unsigned k) { return (x >> k) & 1u; }
 
@@ -130,309 +51,582 @@ inline uint8_t hammingEnc(unsigned nib, unsigned cr) {
     return (uint8_t)(full >> (4 - cr));
 }
 
-inline bool hammingDec(unsigned cw, unsigned era, unsigned cr, uint8_t* nib, unsigned* corrected) {
-    unsigned keep = ~era;
-    unsigned e = (unsigned)__builtin_popcount(era);
-    unsigned dmin = cr < 3 ? 2u : cr;
-    if (e >= dmin) return false;
-    unsigned t = (dmin - 1u - e) / 2u;
-    unsigned best = 99, count = 0, val = 0;
-    for (unsigned j = 0; j < 16; j++) {
-        unsigned d = (unsigned)__builtin_popcount((cw ^ hammingEnc(j, cr)) & keep);
-        if (d < best) {
-            best = d;
-            count = 1;
-            val = j;
-        } else if (d == best) {
-            count++;
-        }
-    }
-    if (count != 1 || best > t) return false;
-    *nib = (uint8_t)val;
-    *corrected += best;
-    return true;
 }
 
-inline unsigned grayIn(unsigned s, unsigned sf) {
-    unsigned x = (s + (1u << sf) - 1u) & ((1u << sf) - 1u);
-    return x ^ (x >> 1);
-}
-
-inline bool decodeBlock(const uint16_t* s, const uint8_t* bad, unsigned rows, unsigned cr, unsigned sf, uint8_t* nib, unsigned* corrected) {
-    unsigned mapped[8];
-    unsigned era = 0;
-    const unsigned mask = (1u << sf) - 1u;
-    for (unsigned i = 0; i < 4 + cr; i++) {
-        if (bad[i]) era |= 1u << (3u + cr - i);
-        if (rows == sf - 2) {
-            unsigned r = ((s[i] + 1u) & mask) >> 2;
-            mapped[i] = (r ^ (r >> 1)) << 2;
-        } else {
-            mapped[i] = grayIn(s[i], sf);
-        }
-    }
-    for (unsigned k = 0; k < rows; k++) {
-        unsigned cw = 0;
-        for (unsigned i = 0; i < 4 + cr; i++) {
-            unsigned j = (i + 2 * rows - k - 1) % rows;
-            cw = cw * 2 + bitOf(mapped[i], sf - 1 - j);
-        }
-        if (!hammingDec(cw, era, cr, nib + k, corrected)) return false;
-    }
-    return true;
-}
-
-inline bool decodeHeader(const uint16_t* s, const uint8_t* bad, int count, unsigned sf, Header* h, uint8_t* extra) {
-    if (count < 8) return false;
-    uint8_t nib[12];
-    unsigned corrected = 0;
-    if (!decodeBlock(s, bad, sf - 2, 4, sf, nib, &corrected)) return false;
-    unsigned length = nib[0] * 16u + nib[1], cr = nib[2] >> 1;
-    bool crc = nib[2] & 1;
-    if (!length || cr < 1 || cr > 4) return false;
-    uint8_t expect[5];
-    headerNibbles(length, cr, crc, expect);
-    if (memcmp(nib, expect, 5)) return false;
-    h->length = (uint8_t)length;
-    h->cr = (uint8_t)cr;
-    h->crc = crc;
-    h->corrected = (uint8_t)corrected;
-    for (unsigned i = 5; i < sf - 2; i++) extra[i - 5] = nib[i];
-    return true;
-}
-
-inline bool decodeCodec(const uint16_t* s, const uint8_t* bad, int count, unsigned sf, bool ldro, Header* h, uint8_t* out, bool* headerOk) {
-    uint8_t nibs[560];
-    uint8_t extra[8];
-    *headerOk = false;
-    if (!decodeHeader(s, bad, count, sf, h, extra)) return false;
-    *headerOk = true;
-    unsigned rows = ldro ? sf - 2 : sf;
-    unsigned have = sf - 7, need = h->length * 2u + (h->crc ? 4u : 0u);
-    for (unsigned i = 0; i < have; i++) nibs[i] = extra[i];
-    unsigned pos = 8;
-    unsigned corrected = h->corrected;
-    while (have < need) {
-        if ((int)(pos + 4 + h->cr) > count) return false;
-        if (have + rows > sizeof(nibs)) return false;
-        if (!decodeBlock(s + pos, bad + pos, rows, h->cr, sf, nibs + have, &corrected)) return false;
-        have += rows;
-        pos += 4 + h->cr;
-    }
-    h->corrected = corrected > 255u ? 255 : (uint8_t)corrected;
-    uint8_t w = 0xFF;
-    for (unsigned j = 0; j < h->length; j++) {
-        out[j] = (uint8_t)((nibs[2 * j] + nibs[2 * j + 1] * 16) ^ w);
-        w = whiteNext(w);
-    }
-    if (h->crc) {
-        unsigned chk = 0;
-        for (unsigned j = 0; j < 4; j++) chk |= (unsigned)nibs[h->length * 2 + j] << (4 * j);
-        if (chk != payloadCrc(out, h->length)) return false;
-    }
-    return true;
-}
-
-inline float fracf(float x) { return x - floorf(x); }
-
-inline float wrapHz(float r, float decHz) { return r - decHz * roundf(r / decHz); }
-
-inline float frameX(float tau, float T, const Params& p) {
-    if (tau < 0.0f) return 0.5f;
-    int j = (int)floorf(tau / T);
-    float u = tau / T - (float)j;
-    float n = (float)(1u << p.sf);
-    if (j >= (int)p.preamble + 2) return 1.0f - u;
-    float shift = 0;
-    if (j == (int)p.preamble) shift = (float)p.sync0 / n;
-    else if (j == (int)p.preamble + 1) shift = (float)p.sync1 / n;
-    float x = u + shift;
-    return x - floorf(x);
-}
-
-inline float frameModel(float tau, float T, const Params& p) {
-    int j = (int)floorf(tau / T);
-    float u = tau / T - (float)j;
-    float n = (float)(1u << p.sf);
-    if (j >= p.preamble + 2) return p.bwHz * (0.5f - u);
-    float shift = 0;
-    if (j == p.preamble) shift = (float)p.sync0 / n;
-    else if (j == p.preamble + 1) shift = (float)p.sync1 / n;
-    return p.bwHz * (fracf(u + shift) - 0.5f);
-}
-
-inline bool burstOn(const Params& p) { return burstModel && p.burstUs > 0.0f && p.decHz > 0.0f; }
-
-inline float frameRes(float f, float tau, float T, const Params& p) {
-    if (!burstOn(p)) return wrapHz(f - frameModel(tau, T, p), p.decHz);
-    float hB = 0.5f * p.burstUs;
-    float t0 = tau - hB;
-    float t1 = tau + hB;
-    if (t0 < 0.0f) return wrapHz(f - frameModel(t1 - 0.5f * p.burstUs, T, p), p.decHz);
-    float f0 = frameModel(t0, T, p);
-    float f1 = frameModel(t1, T, p);
-    int j0 = (int)floorf(t0 / T);
-    int j1 = (int)floorf(t1 / T);
-    bool down0 = j0 >= (int)p.preamble + 2;
-    bool down1 = j1 >= (int)p.preamble + 2;
-    if (down0 == down1 && ((!down0 && f1 >= f0) || (down0 && f1 <= f0))) {
-        return wrapHz(f - frameModel(tau, T, p), p.decHz);
-    }
-    float fL = frameModel(t0 + 0.25f * p.burstUs, T, p);
-    float fR = frameModel(t1 - 0.25f * p.burstUs, T, p);
-    float rL = wrapHz(f - fL, p.decHz);
-    float rR = wrapHz(f - fR, p.decHz);
-    return fabsf(rL) <= fabsf(rR) ? rL : rR;
-}
-
-inline bool frameEnd(float tau, float T, const Params& p) { return tau + 0.5f * p.burstUs >= 12.25f * T; }
-
-inline float quickSelect(float* a, int n, int k) {
-    int lo = 0, hi = n - 1;
-    while (lo < hi) {
-        float pv = a[(lo + hi) / 2];
-        int i = lo, j = hi;
-        while (i <= j) {
-            while (a[i] < pv) i++;
-            while (a[j] > pv) j--;
-            if (i <= j) {
-                float tmp = a[i];
-                a[i] = a[j];
-                a[j] = tmp;
-                i++;
-                j--;
-            }
-        }
-        if (k <= j) hi = j;
-        else if (k >= i) lo = i;
-        else break;
-    }
-    return a[k];
-}
-
-struct SyncFit {
-    float cost;
-    float ts;
-    float fc;
+struct ChirpConfig {
+    uint8_t sf = 7;
+    uint32_t bwHz = 62500;
+    uint16_t preambleSyms = 8;
+    uint16_t sync0 = 24;
+    uint16_t sync1 = 32;
+    int32_t centerOffsetLsb = 0;
+    uint32_t baseWordOverride = 0;
+    float minStepUs = 2.0f;
+    uint8_t atten = 100;
+    uint32_t maxFrameMs = 500;
+    bool invert = false;
+    bool allowCoarse = false;
+    bool alignCarry = true;
 };
 
-inline SyncFit syncSearch(const Burst* b, int n, float centre, float lo, float hi, float step, float T, const Params& p, float* scratch, float clipHz = 3000.0f) {
-    SyncFit best = {1e30f, centre, 0};
-    const float clip = clipHz * clipHz;
-    for (float ts = centre + lo; ts < centre + hi; ts += step) {
-        int m = 0;
-        for (int i = 0; i < n; i++) {
-            float tau = b[i].t - ts;
-            if (tau < 0.1f * T) continue;
-            if (frameEnd(tau, T, p)) break;
-            scratch[m++] = frameRes(b[i].f, tau, T, p);
-        }
-        if (m < 8) continue;
-        float c = quickSelect(scratch, m, m / 2);
-        float cost = 0;
-        for (int i = 0; i < m; i++) {
-            float r = scratch[i] - c;
-            float q = r * r;
-            cost += q < clip ? q : clip;
-        }
-        if (cost < best.cost) best = {cost, ts, c};
-    }
-    return best;
+struct ChirpStats {
+    uint32_t steps;
+    float stepUs;
+    float meanLateUs;
+    float rmsLateUs;
+    float maxLateUs;
+    uint32_t hist[8];
+};
+
+bool chirpBegin(const ChirpConfig& cfg);
+bool chirpSetAtten(uint8_t a);
+bool chirpCw(bool on);
+uint8_t chirpAtten();
+void chirpEnd();
+bool chirpSendFrame(const uint16_t* symbols, size_t count);
+bool chirpMeasureJitter(uint32_t symbols, ChirpStats& out);
+float chirpSymbolUs();
+float chirpStepUs();
+uint32_t chirpStepsPerSymbol();
+float chirpFrameMs(size_t count);
+const char* chirpError();
+const ChirpStats& chirpLastStats();
+uint32_t chirpFrameCycles();
+uint32_t chirpCpuMHz();
+const uint32_t* chirpSymLate(uint32_t* n);
+void chirpWriteCounts(uint32_t* out4);
+uint32_t chirpReadWord();
+uint32_t chirpBaseWord();
+void chirpPrintInfo();
+void chirpBench();
+
+extern "C" {
+void esp_phy_rftest_config(uint32_t mode);
+void esp_phy_wifi_tx_tone(uint32_t start, uint32_t chan, uint32_t backoff);
+void ram_start_tx_tone(uint32_t a, uint32_t b, uint32_t atten, uint32_t c, uint32_t d, uint32_t e);
+void rom_i2c_writeReg(uint32_t block, uint32_t host, uint32_t reg, uint32_t data);
+uint32_t rom_i2c_readReg(uint32_t block, uint32_t host, uint32_t reg);
+void phy_dis_hw_set_freq(void);
+void ram_pbus_force_test(int block, int sub, int value);
+extern uint8_t phy_wifi_pll_track_en;
+extern uint8_t phy_bt_pll_track_en;
+extern uint8_t phy_force_wifi_chan_en;
+extern uint8_t force_hw_set_freq_flag;
+extern uint8_t phy_set_most_tpw_disbg;
 }
 
-inline bool syncFrame(const Burst* b, int n, float powerThreshold, const Params& p, Result* res, float* scratch) {
-    memset(res, 0, sizeof(*res));
-    unsigned N = 1u << p.sf;
-    float T = (float)N / p.bwHz * 1e6f;
-    res->thr = powerThreshold;
-    int first = -1;
-    for (int i = 0; i < n; i++)
-        if (b[i].p > powerThreshold) {
-            first = i;
-            break;
+namespace {
+
+constexpr uint32_t kBlock = 0x63;
+constexpr uint32_t kHost = 0;
+constexpr double kLsbHz = 40000000.0 / 65536.0 * 0.75;
+constexpr uint32_t kMaxSteps = 20000;
+constexpr uint32_t kToneChan = 6;
+
+struct Acc {
+    uint64_t sum;
+    uint64_t sumSq;
+    uint32_t maxLate;
+    uint32_t steps;
+    uint32_t hist[8];
+    uint32_t edge[7];
+};
+
+ChirpConfig g_cfg;
+uint32_t* g_tbl = nullptr;
+uint32_t g_N = 0;
+uint32_t g_M = 0;
+uint32_t g_base = 0;
+uint32_t g_twoBase = 0;
+uint32_t g_symCyc = 0;
+uint32_t g_q = 0;
+uint32_t g_r = 0;
+uint32_t g_cpuMHz = 0;
+uint32_t g_last = 0;
+uint32_t g_next = 0;
+uint32_t g_rem = 0;
+float g_symUs = 0;
+float g_stepUs = 0;
+bool g_on = false;
+bool g_stat = false;
+const char* g_err = "";
+Acc g_acc;
+uint32_t g_symLate[1024];
+uint32_t g_symIdx = 0;
+uint32_t g_wr[3];
+uint32_t g_wrMulti = 0;
+uint32_t g_t0Cyc = 0;
+uint32_t g_t1Cyc = 0;
+ChirpStats g_lastStats;
+uint32_t g_hw = 0;
+double g_qMaxHz = 0;
+double g_qRmsHz = 0;
+uint32_t g_tblMin = 0;
+uint32_t g_tblMax = 0;
+int32_t g_alignShift = 0;
+portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
+
+void intWdtSet(bool on) {
+    WRITE_PERI_REG(TIMG_WDTWPROTECT_REG(1), 0x50D83AA1u);
+    if (on) {
+        WRITE_PERI_REG(TIMG_WDTFEED_REG(1), 1);
+        SET_PERI_REG_MASK(TIMG_WDTCONFIG0_REG(1), TIMG_WDT_EN);
+    } else {
+        CLEAR_PERI_REG_MASK(TIMG_WDTCONFIG0_REG(1), TIMG_WDT_EN);
+    }
+    WRITE_PERI_REG(TIMG_WDTWPROTECT_REG(1), 0);
+}
+
+bool fail(const char* msg) {
+    g_err = msg;
+    return false;
+}
+
+constexpr uint32_t kAnaMaster = 0x3ff4e000u + 4u * kHost;
+constexpr uint32_t kAnaBusy = 0x02000000u;
+constexpr uint32_t kAnaWrite = 0x01000000u;
+
+inline __attribute__((always_inline)) void anaWait() {
+    volatile uint32_t* r = (volatile uint32_t*)kAnaMaster;
+    while (*r & kAnaBusy) {
+    }
+}
+
+inline __attribute__((always_inline)) void anaPut(uint32_t reg, uint32_t val) {
+    volatile uint32_t* r = (volatile uint32_t*)kAnaMaster;
+    while (*r & kAnaBusy) {
+    }
+    *r = kAnaWrite | (val << 16) | (reg << 8) | kBlock;
+}
+
+typedef int (*PbusRd)(int, int);
+const PbusRd pbusRd = (PbusRd)0x40004414;
+volatile uint32_t& toneReg = *(volatile uint32_t*)0x600060b8;
+const uint8_t kCarBlk[5] = {4, 5, 1, 1, 0};
+const uint8_t kCarSub[5] = {1, 1, 1, 2, 1};
+const uint8_t kCarOnOrder[5] = {4, 2, 3, 0, 1};
+uint16_t g_pbusSave[5];
+bool g_carrierIsOff = false;
+
+IRAM_ATTR void carrierOff() {
+    if (g_carrierIsOff) return;
+    for (int i = 0; i < 5; i++) g_pbusSave[i] = (uint16_t)pbusRd(kCarBlk[i], kCarSub[i]);
+    toneReg &= ~(1u << 18);
+    for (int i = 0; i < 5; i++) ram_pbus_force_test(kCarBlk[i], kCarSub[i], 0);
+    g_carrierIsOff = true;
+}
+
+IRAM_ATTR void carrierOn() {
+    if (!g_carrierIsOff) return;
+    for (int i = 0; i < 5; i++) {
+        int k = kCarOnOrder[i];
+        ram_pbus_force_test(kCarBlk[k], kCarSub[k], g_pbusSave[k]);
+    }
+    toneReg |= 1u << 18;
+    g_carrierIsOff = false;
+}
+
+void frameCarrierOn() {
+    carrierOn();
+    phy_dis_hw_set_freq();
+    delayMicroseconds(500);
+}
+
+void frameCarrierOff() {
+    carrierOff();
+}
+
+uint32_t readWord() {
+    anaWait();
+    uint32_t a = rom_i2c_readReg(kBlock, kHost, 3) & 0xFF;
+    uint32_t b = rom_i2c_readReg(kBlock, kHost, 4) & 0xFF;
+    uint32_t c = rom_i2c_readReg(kBlock, kHost, 5) & 0xFF;
+    phy_dis_hw_set_freq();
+    return (a << 16) | (b << 8) | c;
+}
+
+inline __attribute__((always_inline)) void pllPut(uint32_t w) {
+    uint32_t d = w ^ g_last;
+    uint32_t k = 0;
+    if (d & 0xFF0000u) {
+        anaPut(3, (w >> 16) & 0xFF);
+        if (g_stat) g_wr[0]++;
+        k++;
+    }
+    if (d & 0x00FF00u) {
+        anaPut(4, (w >> 8) & 0xFF);
+        if (g_stat) g_wr[1]++;
+        k++;
+    }
+    if (d & 0x0000FFu) {
+        anaPut(5, w & 0xFF);
+        if (g_stat) g_wr[2]++;
+        k++;
+    }
+    if (g_stat && k > 1) g_wrMulti++;
+    g_last = w;
+}
+
+inline __attribute__((always_inline)) uint32_t shiftOf(uint32_t s) {
+    uint32_t v = s & (g_N - 1);
+    uint32_t sh = (uint32_t)(((uint64_t)v * g_M + g_N / 2) / g_N);
+    return sh >= g_M ? 0 : sh;
+}
+
+IRAM_ATTR void playSteps(uint32_t startIdx, uint32_t count, bool down) {
+    uint32_t idx = startIdx;
+    uint32_t next = g_next;
+    uint32_t rem = g_rem;
+    const uint32_t M = g_M;
+    const uint32_t q = g_q;
+    const uint32_t r = g_r;
+    const uint32_t twoBase = g_twoBase;
+    const uint32_t* tbl = g_tbl;
+    const bool stat = g_stat;
+    uint32_t mx = 0;
+    for (uint32_t j = 0; j < count; j++) {
+        uint32_t now;
+        do {
+            now = esp_cpu_get_cycle_count();
+        } while ((int32_t)(now - next) < 0);
+        if (stat) {
+            uint32_t late = now - next;
+            if (late > mx) mx = late;
+            g_acc.steps++;
+            g_acc.sum += late;
+            g_acc.sumSq += (uint64_t)late * late;
+            if (late > g_acc.maxLate) g_acc.maxLate = late;
+            uint32_t b = 0;
+            while (b < 7 && late >= g_acc.edge[b]) b++;
+            g_acc.hist[b]++;
         }
-    res->firstIdx = first;
-    if (first < 0) return false;
-    float td = b[first].t;
-    res->tdUs = td;
-    float cs = (p.tsHi - p.tsLo) > 500.0f ? 4.0f : 1.0f;
-    SyncFit s = syncSearch(b, n, td, p.tsLo, p.tsHi, cs, T, p, scratch, 20000.0f);
-    if (s.cost >= 1e29f) return false;
-    if (cs > 1.0f) s = syncSearch(b, n, s.ts, -cs, cs + 1.0f, 1.0f, T, p, scratch, 6000.0f);
-    res->syncCost0 = s.cost;
-    s = syncSearch(b, n, s.ts, -2.0f, 2.0f, 0.25f, T, p, scratch, 3000.0f);
-    res->syncCost = s.cost;
-    int m = 0;
-    for (int i = 0; i < n; i++) {
-        float tau = b[i].t - s.ts;
-        if (tau < 0.1f * T || frameEnd(tau, T, p)) continue;
-        scratch[m++] = frameRes(b[i].f, tau, T, p);
-    }
-    res->fcM = m;
-    if (m < 8) return false;
-    float c = quickSelect(scratch, m, m / 2);
-    float acc = 0;
-    int cnt = 0;
-    for (int i = 0; i < m; i++)
-        if (fabsf(scratch[i] - c) < 4000.0f) {
-            acc += scratch[i];
-            cnt++;
+        uint32_t w = tbl[idx];
+        if (down) w = twoBase - w;
+        pllPut(w);
+        next += q;
+        rem += r;
+        if (rem >= M) {
+            rem -= M;
+            next++;
         }
-    float fc = cnt ? acc / cnt : c;
-    res->fcHz = fc;
-    res->tsUs = s.ts;
-    res->fcMedian = c;
-    res->fcCnt = cnt;
-    double sx = 0, sy = 0, sxx = 0, sxy = 0;
-    int rn = 0;
-    for (int i = 0; i < n; i++) {
-        float tau = b[i].t - s.ts;
-        if (tau < 0.1f * T || frameEnd(tau, T, p)) continue;
-        int j = (int)(tau / T);
-        if (j > 12) j = 12;
-        float r = frameRes(b[i].f - fc, tau, T, p);
-        res->segN[j]++;
-        res->segMean[j] += r;
-        res->segRms[j] += r * r;
-        double x = tau / T;
-        sx += x;
-        sy += r;
-        sxx += x * x;
-        sxy += x * r;
-        rn++;
+        if (++idx == M) idx = 0;
     }
-    for (int j = 0; j < 13; j++) {
-        if (res->segN[j]) {
-            res->segMean[j] /= (float)res->segN[j];
-            res->segRms[j] = sqrtf(res->segRms[j] / (float)res->segN[j]);
-        }
+    g_next = next;
+    g_rem = rem;
+    if (stat && g_symIdx < 1024) g_symLate[g_symIdx++] = mx;
+}
+
+IRAM_ATTR void playFrame(const uint16_t* sym, size_t count) {
+    const uint32_t M = g_M;
+    g_rem = 0;
+    g_symIdx = 0;
+    g_t0Cyc = esp_cpu_get_cycle_count();
+    g_next = g_t0Cyc + 50 * g_cpuMHz;
+    for (uint32_t i = 0; i < g_cfg.preambleSyms; i++) playSteps(0, M, false);
+    playSteps(shiftOf(g_cfg.sync0), M, false);
+    playSteps(shiftOf(g_cfg.sync1), M, false);
+    playSteps(0, M, true);
+    playSteps(0, M, true);
+    playSteps(0, M / 4, true);
+    for (size_t i = 0; i < count; i++) playSteps(shiftOf(sym[i]), M, false);
+    pllPut(g_base);
+    anaWait();
+    g_t1Cyc = esp_cpu_get_cycle_count();
+}
+
+IRAM_ATTR void playRepeat(uint32_t symbols) {
+    const uint32_t M = g_M;
+    g_rem = 0;
+    g_next = esp_cpu_get_cycle_count() + 50 * g_cpuMHz;
+    for (uint32_t i = 0; i < symbols; i++) playSteps(0, M, false);
+    pllPut(g_base);
+    anaWait();
+}
+
+bool buildTable(uint32_t base) {
+    g_tbl = (uint32_t*)heap_caps_malloc((size_t)g_M * sizeof(uint32_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!g_tbl) return fail("table alloc failed");
+    double halfLsb = (double)g_cfg.bwHz * 0.5 / kLsbHz;
+    if ((double)base < halfLsb + 4.0 || (double)base + halfLsb + 4.0 > 16777215.0) {
+        heap_caps_free(g_tbl);
+        g_tbl = nullptr;
+        return fail("base word too close to register edge");
     }
-    res->resN = rn;
-    double den = (double)rn * sxx - sx * sx;
-    if (rn > 2 && den > 1e-9) {
-        res->resSlope = (float)(((double)rn * sxy - sx * sy) / den);
-        res->resIcpt = (float)((sy - (double)res->resSlope * sx) / rn);
+    double qMax = 0;
+    double qSq = 0;
+    uint32_t tMin = 0xFFFFFFFFu;
+    uint32_t tMax = 0;
+    for (uint32_t j = 0; j < g_M; j++) {
+        double u = ((double)j + 0.5) / (double)g_M;
+        double f = (u - 0.5) * (double)g_cfg.bwHz;
+        long off = lround(f / kLsbHz);
+        if (g_cfg.invert) off = -off;
+        g_tbl[j] = (uint32_t)((long)base + off);
+        double actual = (double)(g_cfg.invert ? -off : off) * kLsbHz;
+        double err = actual - f;
+        if (fabs(err) > qMax) qMax = fabs(err);
+        qSq += err * err;
+        if (g_tbl[j] < tMin) tMin = g_tbl[j];
+        if (g_tbl[j] > tMax) tMax = g_tbl[j];
     }
-    float tdat = s.ts + 12.25f * T;
-    res->tdatUs = tdat;
+    g_qMaxHz = qMax;
+    g_qRmsHz = sqrt(qSq / (double)g_M);
+    g_tblMin = tMin;
+    g_tblMax = tMax;
     return true;
 }
 
+void statBegin() {
+    memset(&g_acc, 0, sizeof(g_acc));
+    const float edgesUs[7] = {0.1f, 0.5f, 1.0f, 2.0f, 5.0f, 10.0f, 50.0f};
+    for (int i = 0; i < 7; i++) g_acc.edge[i] = (uint32_t)lroundf(edgesUs[i] * (float)g_cpuMHz);
+    memset(g_wr, 0, sizeof(g_wr));
+    g_wrMulti = 0;
+    g_symIdx = 0;
+    g_stat = true;
 }
 
-SOC_RESERVE_MEMORY_REGION(0x3ffe8000, 0x3fff8000, esp32_rf_dump);
+void statEnd(ChirpStats& out) {
+    g_stat = false;
+    double mhz = (double)g_cpuMHz;
+    out.steps = g_acc.steps;
+    out.stepUs = g_stepUs;
+    out.meanLateUs = g_acc.steps ? (float)((double)g_acc.sum / g_acc.steps / mhz) : 0.0f;
+    out.rmsLateUs = g_acc.steps ? (float)(sqrt((double)g_acc.sumSq / g_acc.steps) / mhz) : 0.0f;
+    out.maxLateUs = (float)((double)g_acc.maxLate / mhz);
+    for (int i = 0; i < 8; i++) out.hist[i] = g_acc.hist[i];
+}
 
-extern "C" {
-unsigned ram_chip_i2c_readReg(unsigned, unsigned, unsigned);
-void ram_chip_i2c_writeReg(unsigned, unsigned, unsigned, unsigned);
-void rom_pbus_workmode(void);
-void rom_pbus_xpd_rx_on(int);
-void rom_pbus_xpd_tx_off(void);
-void rom_set_rxclk_en(int);
-void set_chanfreq(unsigned mhz, unsigned mode);
-void rom_set_rf_freq_offset(unsigned crystal, unsigned mhz, int offset);
-void set_rx_gain_table(unsigned mhz, unsigned mode);
-extern uint32_t chip7_sleep_params[];
+}
+
+bool chirpBegin(const ChirpConfig& cfg) {
+    if (g_on) chirpEnd();
+    if (cfg.sf < 5 || cfg.sf > 12) return fail("sf out of range");
+    if (cfg.bwHz < 1000) return fail("bandwidth too small");
+    if (cfg.minStepUs < 1.0f) return fail("min step too small");
+    g_cfg = cfg;
+    g_N = 1u << cfg.sf;
+    g_cpuMHz = getCpuFrequencyMhz();
+    double symUs = (double)g_N * 1e6 / (double)cfg.bwHz;
+    uint32_t M = (uint32_t)(symUs / (double)cfg.minStepUs);
+    if (M < 8) return fail("too few steps per symbol");
+    if (M > kMaxSteps) return fail("too many steps per symbol");
+    if (M < g_N && !cfg.allowCoarse) return fail("steps per symbol below symbol alphabet");
+    g_M = M;
+    g_symUs = (float)symUs;
+    g_stepUs = (float)(symUs / (double)M);
+    g_symCyc = (uint32_t)((uint64_t)g_N * g_cpuMHz * 1000000ull / cfg.bwHz);
+    g_q = g_symCyc / M;
+    g_r = g_symCyc % M;
+
+    esp_phy_rftest_config(1);
+    esp_phy_enable(PHY_MODEM_WIFI);
+    esp_phy_wifi_tx_tone(1, kToneChan, 0);
+    ram_start_tx_tone(1, 0, cfg.atten, 0, 0, 0);
+    phy_wifi_pll_track_en = 0;
+    phy_bt_pll_track_en = 0;
+    phy_force_wifi_chan_en = 1;
+    force_hw_set_freq_flag = 1;
+    phy_set_most_tpw_disbg = 1;
+    delay(20);
+
+    uint32_t hw = readWord();
+    uint32_t base = cfg.baseWordOverride ? cfg.baseWordOverride : hw;
+    base = (uint32_t)((int64_t)base + cfg.centerOffsetLsb);
+    g_alignShift = 0;
+    if (cfg.alignCarry) {
+        uint32_t half = (uint32_t)ceil((double)cfg.bwHz * 0.5 / kLsbHz) + 2;
+        uint32_t span = 2 * half;
+        if (span <= 252) {
+            uint32_t lo = (base - half) & 0xFFu;
+            if (lo + span > 255) {
+                uint32_t down = lo - (255 - span);
+                uint32_t up = 256 - lo;
+                int32_t shift = (down <= up) ? -(int32_t)down : (int32_t)up;
+                base = (uint32_t)((int64_t)base + shift);
+                g_alignShift = shift;
+            }
+        }
+    }
+    g_last = hw;
+    g_hw = hw;
+    if (!buildTable(base)) return false;
+    g_base = base;
+    g_twoBase = 2 * base;
+    pllPut(g_base);
+    anaWait();
+    g_on = true;
+    carrierOff();
+    return true;
+}
+
+bool chirpCw(bool on) {
+    if (!g_on) return fail("not started");
+    if (on) frameCarrierOn();
+    else frameCarrierOff();
+    return true;
+}
+
+bool chirpSetAtten(uint8_t a) {
+    if (!g_on) return fail("not started");
+    volatile uint32_t* r = (volatile uint32_t*)0x3ff460b8u;
+    uint32_t v = *r;
+    v &= ~(0xFFu << 10);
+    v |= (((uint32_t)(-(int32_t)a)) & 0xFFu) << 10;
+    *r = v;
+    g_cfg.atten = a;
+    return true;
+}
+
+uint8_t chirpAtten() {
+    return g_cfg.atten;
+}
+
+void chirpEnd() {
+    if (!g_on) return;
+    carrierOn();
+    phy_dis_hw_set_freq();
+    pllPut(g_base);
+    anaWait();
+    esp_phy_wifi_tx_tone(0, kToneChan, 0);
+    if (g_tbl) {
+        heap_caps_free(g_tbl);
+        g_tbl = nullptr;
+    }
+    g_on = false;
+}
+
+bool chirpSendFrame(const uint16_t* symbols, size_t count) {
+    if (!g_on) return fail("not started");
+    if (count && !symbols) return fail("null symbols");
+    if (chirpFrameMs(count) > (float)g_cfg.maxFrameMs) return fail("frame longer than maxFrameMs");
+    statBegin();
+    frameCarrierOn();
+    intWdtSet(false);
+    portENTER_CRITICAL(&g_mux);
+    playFrame(symbols, count);
+    portEXIT_CRITICAL(&g_mux);
+    intWdtSet(true);
+    frameCarrierOff();
+    statEnd(g_lastStats);
+    return true;
+}
+
+bool chirpMeasureJitter(uint32_t symbols, ChirpStats& out) {
+    if (!g_on) return fail("not started");
+    if (symbols == 0) return fail("zero symbols");
+    if ((float)symbols * g_symUs / 1000.0f > (float)g_cfg.maxFrameMs) return fail("measurement longer than maxFrameMs");
+    statBegin();
+    frameCarrierOn();
+    portENTER_CRITICAL(&g_mux);
+    playRepeat(symbols);
+    portEXIT_CRITICAL(&g_mux);
+    frameCarrierOff();
+    statEnd(out);
+    return true;
+}
+
+float chirpSymbolUs() {
+    return g_symUs;
+}
+
+float chirpStepUs() {
+    return g_stepUs;
+}
+
+uint32_t chirpStepsPerSymbol() {
+    return g_M;
+}
+
+float chirpFrameMs(size_t count) {
+    return ((float)g_cfg.preambleSyms + 4.25f + (float)count) * g_symUs / 1000.0f;
+}
+
+const char* chirpError() {
+    return g_err;
+}
+
+const ChirpStats& chirpLastStats() {
+    return g_lastStats;
+}
+
+uint32_t chirpFrameCycles() {
+    return g_t1Cyc - g_t0Cyc;
+}
+
+uint32_t chirpCpuMHz() {
+    return g_cpuMHz;
+}
+
+const uint32_t* chirpSymLate(uint32_t* n) {
+    *n = g_symIdx;
+    return g_symLate;
+}
+
+void chirpWriteCounts(uint32_t* out4) {
+    out4[0] = g_wr[0];
+    out4[1] = g_wr[1];
+    out4[2] = g_wr[2];
+    out4[3] = g_wrMulti;
+}
+
+uint32_t chirpReadWord() {
+    return readWord();
+}
+
+uint32_t chirpBaseWord() {
+    return g_base;
+}
+
+void chirpPrintInfo() {
+    Serial.printf("dbg tx cfg sf=%u bw=%lu pre=%u sync=%u/%u atten=%u base_override=%lu center_off_lsb=%ld min_step_us=%.2f invert=%d max_frame_ms=%lu tone_chan=%lu\n",
+                  (unsigned)g_cfg.sf, (unsigned long)g_cfg.bwHz, (unsigned)g_cfg.preambleSyms, (unsigned)g_cfg.sync0,
+                  (unsigned)g_cfg.sync1, (unsigned)g_cfg.atten, (unsigned long)g_cfg.baseWordOverride, (long)g_cfg.centerOffsetLsb,
+                  g_cfg.minStepUs, (int)g_cfg.invert, (unsigned long)g_cfg.maxFrameMs, (unsigned long)kToneChan);
+    Serial.printf("dbg tx timing cpu_mhz=%lu N=%lu M=%lu sym_cyc=%lu q=%lu r=%lu sym_us=%.3f step_us=%.3f step_hz=%.1f lsb_hz=%.3f\n",
+                  (unsigned long)g_cpuMHz, (unsigned long)g_N, (unsigned long)g_M, (unsigned long)g_symCyc, (unsigned long)g_q,
+                  (unsigned long)g_r, g_symUs, g_stepUs, (double)g_cfg.bwHz / (double)g_M, kLsbHz);
+    Serial.printf("dbg tx pll hw_word=0x%06lx base=0x%06lx two_base=0x%06lx readback=0x%06lx last_written=0x%06lx align_shift_lsb=%ld\n", (unsigned long)g_hw,
+                  (unsigned long)g_base, (unsigned long)g_twoBase, (unsigned long)readWord(), (unsigned long)g_last, (long)g_alignShift);
+    Serial.printf("dbg tx table min=0x%06lx max=0x%06lx span_lsb=%lu q_max_hz=%.1f q_rms_hz=%.1f first=0x%06lx mid=0x%06lx last=0x%06lx\n",
+                  (unsigned long)g_tblMin, (unsigned long)g_tblMax, (unsigned long)(g_tblMax - g_tblMin), g_qMaxHz, g_qRmsHz,
+                  g_tbl ? (unsigned long)g_tbl[0] : 0ul, g_tbl ? (unsigned long)g_tbl[g_M / 2] : 0ul,
+                  g_tbl ? (unsigned long)g_tbl[g_M - 1] : 0ul);
+}
+
+void chirpBench() {
+    if (!g_on) {
+        Serial.println("dbg tx bench: not started");
+        return;
+    }
+    const uint32_t n = 2000;
+    const uint32_t a = g_base & 0xFFu;
+    const uint32_t b = (a == 255u) ? a - 1u : a + 1u;
+    const double mhz = (double)g_cpuMHz;
+    portENTER_CRITICAL(&g_mux);
+    phy_dis_hw_set_freq();
+    anaWait();
+    uint32_t t0 = esp_cpu_get_cycle_count();
+    for (uint32_t i = 0; i < n; i++) anaPut(5, (i & 1u) ? b : a);
+    uint32_t t1 = esp_cpu_get_cycle_count();
+    anaWait();
+    uint32_t t2 = esp_cpu_get_cycle_count();
+    anaWait();
+    uint32_t t3 = esp_cpu_get_cycle_count();
+    anaPut(5, a);
+    uint32_t t4 = esp_cpu_get_cycle_count();
+    anaWait();
+    uint32_t r0 = esp_cpu_get_cycle_count();
+    for (uint32_t i = 0; i < n / 4; i++) rom_i2c_writeReg(kBlock, kHost, 5, (i & 1u) ? b : a);
+    uint32_t r1 = esp_cpu_get_cycle_count();
+    phy_dis_hw_set_freq();
+    anaPut(5, a);
+    anaWait();
+    portEXIT_CRITICAL(&g_mux);
+    g_last = g_base;
+    Serial.printf("dbg tx bench direct_issue_us=%.3f direct_total_us=%.3f idle_store_us=%.3f rom_us=%.3f n=%lu cpu_mhz=%lu\n",
+                  (double)(t1 - t0) / n / mhz, (double)(t2 - t0) / n / mhz, (double)(t4 - t3) / mhz,
+                  (double)(r1 - r0) / (n / 4) / mhz, (unsigned long)n, (unsigned long)g_cpuMHz);
 }
 
 namespace {
@@ -442,6 +636,8 @@ constexpr uint32_t kBwHz = 500000;
 constexpr uint8_t kPreamble = 8;
 constexpr uint16_t kSync0 = 8;
 constexpr uint16_t kSync1 = 16;
+uint8_t g_cr = 4;
+constexpr bool kCrc = true;
 constexpr bool kLdro = true;
 
 struct SfRow {
@@ -469,194 +665,15 @@ constexpr uint32_t sfSymNs(uint8_t sf) { return (uint32_t)(((uint64_t)1 << sf) *
 
 static_assert(kSF >= 5 && kSF <= 12, "sf 5..12");
 static_assert(sfRow(kSF).sf == kSF && sfRow(kSF).bins == (1u << kSF), "sf table");
+constexpr int kMaxSyms = 900;
+constexpr uint32_t kBeaconMs = 491;
 
-constexpr float kFs = 16e6f;
-constexpr uint32_t kRateBits = BIT(16);
-constexpr uint32_t kBurstN = 512;
-constexpr uint32_t kDec = 16;
-constexpr uint32_t kMixN = 8;
-constexpr uint32_t kGroups = kBurstN / kDec;
-constexpr float kDecRate = 1e6f;
-static_assert(kBurstN % kDec == 0, "burst");
-static_assert(kDec % kMixN == 0, "mix");
-constexpr uint32_t kLoMhz = 2435;
-constexpr bool kInvert = false;
-constexpr bool kNegQ = true;
-constexpr int kManualGain = 60;
-constexpr uint32_t kPostUs = 2;
-constexpr uint32_t kCapTimeoutUs = 500;
+static_assert(kSF >= 7 && kSF <= 12, "encoder needs sf 7..12");
 
-constexpr uint32_t kDumpCtrl = 0x60033d90u;
-constexpr uint32_t kDumpStatus = 0x60033d94u;
-constexpr uint32_t kDumpBytes = 0x60033dc4u;
-constexpr uint32_t kRxGain = 0x3ff5c02cu;
-constexpr uintptr_t kSamplesAddr = 0x3ffe8000u;
-constexpr unsigned kLoBlock = 0x65;
-constexpr unsigned kLoHost = 4;
-constexpr unsigned kLoReg = 0;
-constexpr unsigned kLoMask = 0x10;
-
-constexpr uint32_t kCap = 6144;
-constexpr uint32_t kScratchN = 1200;
-constexpr uint32_t kBootBursts = 24;
-constexpr float kBootPMin = 5.0f;
-constexpr uint32_t kBootTrim = 2;
-constexpr uint32_t kAgcPeriodMs = 5000;
-constexpr float kAgcStepRatio = 1.26f;
-constexpr float kRssiOffsetDb = 0.0f;
-constexpr int kAgcSeedMax = 6;
-constexpr int kAgcDeadStep = 4;
-constexpr uint32_t kBootMsgMs = 2000;
-constexpr float kTrigDevHz = 8000.0f;
-constexpr float kParkDevHz = 3000.0f;
-constexpr float kEndDevHz = 5000.0f;
-constexpr uint32_t kTrigRun = 3;
-constexpr uint32_t kEndRun = 20;
-constexpr uint32_t kMinBursts = 60;
-constexpr uint32_t kHistBins = 64;
-constexpr uint32_t kPulseWin = 4096;
-constexpr float kPulseRatio = 8.0f;
-constexpr float kPulseTsLo = 250.0f;
-constexpr float kPulseTsHi = 900.0f;
-constexpr uint32_t kStatusMs = 5000;
-constexpr uint32_t kDecStack = 16384;
-constexpr UBaseType_t kDecPrio = 1;
-constexpr BaseType_t kDecCore = 0;
-
-enum State { kBoot, kIdle, kRec };
-
-struct Pending {
-    double t;
-    float f;
-    float p;
-};
-
-struct Job {
-    lb::Burst* b;
-    uint32_t n;
-    uint32_t rec;
-    uint32_t quiet;
-    float thr;
-    float pp;
-    float fc;
-    float ps;
-    float pn;
-    float pk;
-    int gain;
-    uint32_t frameId;
-    const char* why;
-    uint32_t iqBank;
-    uint32_t iqN;
-};
-
-struct LoPlan {
-    unsigned mhz;
-    int offsetKhz;
-    bool alternate;
-};
-
-const volatile uint32_t* const kSamples = (const volatile uint32_t*)kSamplesAddr;
-
-lb::Params g_prm = {kSF, kBwHz, kPreamble, kSync0, kSync1, kLdro, kPulseTsLo, kPulseTsHi, kBurstN / kFs * 1e6f, kDecRate};
-lb::Burst* g_bursts = nullptr;
-lb::Burst* g_burstsAlt = nullptr;
-Job g_job;
-volatile bool g_decBusy = false;
-TaskHandle_t g_decTask = nullptr;
-volatile uint32_t g_drops = 0;
-uint32_t g_lastGainFix = 0;
-uint32_t g_deadTries = 0;
-volatile bool g_terse = true;
-float* g_scratch = nullptr;
-lb::Result* g_res = nullptr;
-
-State g_state = kBoot;
-uint32_t g_bootN = 0;
-uint32_t g_bootRej = 0;
-float g_bootF[kBootBursts];
-float g_bootP[kBootBursts];
-float g_fc = 0;
-float g_pp = 0;
-float g_pn = 0;
-float g_thr = 0;
-uint32_t g_hist[kHistBins];
-uint32_t g_histN = 0;
-uint32_t g_run = 0;
-Pending g_pend[kTrigRun];
-uint32_t g_recCount = 0;
-uint32_t g_quiet = 0;
-double g_baseUs = 0;
-
-uint32_t g_cpuMHz = 240;
-uint32_t g_lastCyc = 0;
-double g_hiCyc = 0;
-double g_lastT = 0;
-double g_dtSum = 0;
-uint32_t g_dtN = 0;
-double g_procSum = 0;
-uint32_t g_procN = 0;
-uint32_t g_framesOk = 0;
-uint32_t g_framesBad = 0;
-uint32_t g_capFail = 0;
-uint32_t g_lastStatus = 0;
-uint32_t g_lastFailMsg = 0;
-bool g_ready = false;
-unsigned g_freqMhz = kLoMhz;
-
-uint16_t g_exp[900];
-char g_expText[64];
-bool g_expSet = false;
-bool g_dumpNext = false;
-bool g_dumpAll = false;
-bool g_symTable = false;
-int g_manualGain = kManualGain;
-bool g_agcOn = true;
-bool g_agcSeed = true;
-int g_agcGMin = 50;
-int g_agcGMax = 75;
-int g_agcCeil = 75;
-float g_agcLo = 1000.0f;
-float g_agcHi = 2500.0f;
-float g_agcUpPrev = 0.0f;
-int g_agcDir = 0;
-int g_agcHits = 0;
-uint32_t g_agcLast = 0;
-volatile bool g_agcMsgPending = false;
-volatile int g_agcMsgGain = 0;
-volatile int g_agcMsgWhy = 0;
-volatile float g_agcMsgPp = 0;
-uint32_t g_frameId = 0;
-uint32_t g_lastN = 0;
-bool g_haveN = false;
-uint32_t g_errHist[11];
-double g_errSum = 0;
-double g_errSq = 0;
-uint32_t g_errCnt = 0;
-uint32_t g_hdrOk = 0;
-uint32_t g_shortFrames = 0;
-uint32_t g_falseTrig = 0;
-uint32_t g_capEnds = 0;
-double g_nMean = 0;
-double g_nM2 = 0;
-uint32_t g_nN = 0;
-double g_pSum = 0;
-double g_dtMin = 1e9;
-double g_dtMax = 0;
-double g_procMax = 0;
-double g_capSum = 0;
-uint32_t g_capMax = 0;
-uint32_t g_capN = 0;
-uint32_t g_lastRes = 0;
-uint32_t g_rateBitsCur = kRateBits;
-uint32_t g_capTimeoutCur = kCapTimeoutUs;
-uint32_t g_capDoneCyc = 0;
-volatile uint32_t g_capReqN = 0;
-volatile uint32_t g_capReqRb = 0;
-uint32_t g_lastSt = 0;
-char g_cmd[96];
-size_t g_cmdLen = 0;
-char g_cmdRun[96];
-volatile bool g_cmdReady = false;
+uint8_t g_dbgNibs[520];
+unsigned g_dbgCnt = 0;
+unsigned g_dbgCrc = 0;
+uint8_t g_dbgFirst[12];
 
 unsigned grayInv(unsigned x) {
     unsigned b = x;
@@ -695,10 +712,14 @@ int loraEncode(const uint8_t* payload, unsigned n, unsigned sf, unsigned cr, boo
         nibs[cnt++] = x & 15;
         nibs[cnt++] = x >> 4;
     }
+    g_dbgCrc = 0;
     if (crc) {
         unsigned chk = lb::payloadCrc(payload, n);
+        g_dbgCrc = chk;
         for (unsigned j = 0; j < 4; j++) nibs[cnt++] = (chk >> (4 * j)) & 15;
     }
+    g_dbgCnt = cnt;
+    memcpy(g_dbgNibs, nibs, cnt);
     unsigned hrows = sf - 2;
     unsigned take = hrows - 5;
     unsigned avail = cnt < take ? cnt : take;
@@ -706,6 +727,7 @@ int loraEncode(const uint8_t* payload, unsigned n, unsigned sf, unsigned cr, boo
     memset(first, 0, sizeof(first));
     lb::headerNibbles(n, cr, crc, first);
     memcpy(first + 5, nibs, avail);
+    memcpy(g_dbgFirst, first, sizeof(first));
     if (maxSyms < 8) return -1;
     encodeBlock(first, hrows, 4, sf, true, syms);
     int ns = 8;
@@ -726,1483 +748,235 @@ int loraEncode(const uint8_t* payload, unsigned n, unsigned sf, unsigned cr, boo
     return ns;
 }
 
-int circErr(int rx, int ex, int N) {
-    int e = (rx - ex) % N;
-    if (e < 0) e += N;
-    if (e >= N / 2) e -= N;
-    return e;
+char s_line[256];
+size_t s_len = 0;
+bool s_ready = false;
+uint32_t s_counter = 0;
+uint32_t s_lastBeacon = 0;
+uint32_t s_beaconMs = kBeaconMs;
+bool s_beaconOn = true;
+bool s_verbose = false;
+bool s_fixed = true;
+char s_fixText[64] = "0123456789 the quick brown fox 9876543";
+uint32_t s_frameId = 0;
+uint32_t s_sent = 0;
+uint32_t s_failed = 0;
+float s_lateMaxAll = 0;
+double s_wallErrSum = 0;
+uint32_t s_wallErrN = 0;
+
+void printStats(const char* label, const ChirpStats& st) {
+    Serial.printf("dbg tx %s steps=%lu step_us=%.3f late_mean_us=%.3f late_rms_us=%.3f late_max_us=%.3f hist[<0.1,<0.5,<1,<2,<5,<10,<50,>=50us]=%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+                  label, (unsigned long)st.steps, st.stepUs, st.meanLateUs, st.rmsLateUs, st.maxLateUs, (unsigned long)st.hist[0],
+                  (unsigned long)st.hist[1], (unsigned long)st.hist[2], (unsigned long)st.hist[3], (unsigned long)st.hist[4],
+                  (unsigned long)st.hist[5], (unsigned long)st.hist[6], (unsigned long)st.hist[7]);
+    uint32_t n = 0;
+    const uint32_t* late = chirpSymLate(&n);
+    Serial.printf("dbg tx %s max_late_per_call_us(%lu):", label, (unsigned long)n);
+    for (uint32_t i = 0; i < n; i++) Serial.printf(" %.2f", (double)late[i] / (double)chirpCpuMHz());
+    Serial.println();
 }
 
-
-LoPlan loPlan(unsigned mhz) {
-    bool alt = mhz >= 1842 && mhz < 2210;
-    unsigned khz = mhz * (alt ? 1200u : 1000u);
-    return {khz / 1000u, (int)(khz % 1000u), alt};
-}
-
-bool loSelect(bool alternate) {
-    unsigned old = ram_chip_i2c_readReg(kLoBlock, kLoHost, kLoReg);
-    unsigned value = (old & ~kLoMask) | (alternate ? kLoMask : 0u);
-    if (value != old) ram_chip_i2c_writeReg(kLoBlock, kLoHost, kLoReg, value);
-    return value != old;
-}
-
-void directRetune(const LoPlan& plan) {
-    unsigned xtal = rtc_clk_xtal_freq_get();
-    unsigned cap = ram_chip_i2c_readReg(0x62, 1, 0);
-    ram_chip_i2c_writeReg(0x62, 1, 0, cap & ~0x80u);
-    rom_set_rf_freq_offset(xtal == 26 ? 1 : xtal == 24 ? 2 : 0, plan.mhz, (plan.offsetKhz * 1024 + 500) / 1000);
-}
-
-void rxRecalibrate(unsigned mhz) {
-    _lock_t lock = phy_get_lock();
-    _lock_acquire(&lock);
-    REG_CLR_BIT(kRxGain, BIT(23));
-    LoPlan plan = loPlan(mhz);
-    directRetune(plan);
-    loSelect(plan.alternate);
-    chip7_sleep_params[0] &= ~0x20320u;
-    set_rx_gain_table(plan.mhz, 0);
-    _lock_release(&lock);
-}
-
-void applyGain() {
-    uint32_t gain = REG_READ(kRxGain);
-    if (g_manualGain < 0)
-        REG_CLR_BIT(kRxGain, BIT(23));
-    else
-        REG_WRITE(kRxGain, (gain & 0x7fffffu) | ((uint32_t)g_manualGain << 24) | BIT(23));
-}
-
-void tuneRx(unsigned mhz) {
-    rxRecalibrate(mhz);
-    LoPlan plan = loPlan(mhz);
-    loSelect(false);
-    bool channel = (mhz >= 2412 && mhz <= 2472 && (mhz - 2412) % 5 == 0) || mhz == 2484;
-    set_chanfreq(channel ? mhz : 2412, 0);
-    if (!channel) directRetune(plan);
-}
-
-void prepareRx() {
-    tuneRx(g_freqMhz);
-    rom_pbus_workmode();
-    rom_pbus_xpd_tx_off();
-    rom_pbus_xpd_rx_on(1);
-    rom_set_rxclk_en(1);
-    applyGain();
-    if (loSelect(loPlan(g_freqMhz).alternate)) esp_rom_delay_us(3000);
-}
-
-bool rxInit() {
-    esp_err_t e = nvs_flash_init();
-    if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        nvs_flash_erase();
-        e = nvs_flash_init();
+void sendPayload(const uint8_t* p, size_t n, const char* tag) {
+    uint16_t syms[kMaxSyms];
+    int ns = loraEncode(p, (unsigned)n, kSF, g_cr, kCrc, kLdro, syms, kMaxSyms);
+    if (ns < 0) {
+        Serial.println("tx encode failed");
+        return;
     }
-    if (e != ESP_OK) return false;
-    e = esp_event_loop_create_default();
-    if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) return false;
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    if (esp_wifi_init(&cfg) != ESP_OK) return false;
-    if (esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK) return false;
-    if (esp_wifi_set_mode(WIFI_MODE_NULL) != ESP_OK) return false;
-    if (esp_wifi_start() != ESP_OK) return false;
-    esp_wifi_set_ps(WIFI_PS_NONE);
-    if (esp_wifi_set_promiscuous(true) != ESP_OK) return false;
-    if (esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE) != ESP_OK) return false;
-    prepareRx();
-    return true;
-}
-
-bool captureBurst(uint32_t n, uint32_t* startCyc) {
-    uint32_t owner = DPORT_REG_READ(DPORT_IRAM_DRAM_AHB_SEL_REG);
-    uint32_t bytes = REG_READ(kDumpBytes);
-    REG_WRITE(kDumpCtrl, 0);
-    DPORT_REG_WRITE(DPORT_IRAM_DRAM_AHB_SEL_REG, (owner & ~DPORT_MAC_DUMP_MODE_M) | (3u << DPORT_MAC_DUMP_MODE_S));
-    REG_WRITE(kDumpBytes, 0x03020100u);
-    REG_WRITE(kDumpCtrl, n | BIT(31) | g_rateBitsCur);
-    uint32_t t0 = esp_cpu_get_cycle_count();
-    REG_SET_BIT(kDumpCtrl, BIT(19));
-    REG_CLR_BIT(kDumpCtrl, BIT(19));
-    uint32_t limit = g_capTimeoutCur * g_cpuMHz;
-    while (!(REG_READ(kDumpCtrl) & BIT(18))) {
-        if (esp_cpu_get_cycle_count() - t0 > limit) break;
+    s_frameId++;
+    if (s_verbose) {
+        Serial.printf("dbg tx FRAME %lu up_ms=%lu tag=%s len=%u syms=%d exp_frame_ms=%.3f heap=%lu text=\"", (unsigned long)s_frameId,
+                      (unsigned long)millis(), tag, (unsigned)n, ns, chirpFrameMs((size_t)ns), (unsigned long)ESP.getFreeHeap());
+        for (size_t i = 0; i < n; i++) Serial.write((p[i] >= 32 && p[i] < 127) ? p[i] : '.');
+        Serial.print("\" hex=");
+        for (size_t i = 0; i < n; i++) Serial.printf("%02x", p[i]);
+        Serial.printf(" crc=0x%04x\n", g_dbgCrc);
+        Serial.print("dbg tx hdr_nibs:");
+        for (unsigned i = 0; i < kSF - 2; i++) Serial.printf(" %x", g_dbgFirst[i]);
+        Serial.printf("\ndbg tx data_nibs(%u, whitened+crc):", g_dbgCnt);
+        for (unsigned i = 0; i < g_dbgCnt; i++) Serial.printf(" %x", g_dbgNibs[i]);
+        Serial.println();
+        Serial.print("dbg tx syms:");
+        for (int i = 0; i < ns; i++) Serial.printf(" %u", (unsigned)syms[i]);
+        Serial.println();
+        Serial.flush();
     }
-    g_capDoneCyc = esp_cpu_get_cycle_count();
-    uint32_t result = REG_READ(kDumpCtrl);
-    uint32_t status = REG_READ(kDumpStatus);
-    g_lastRes = result;
-    g_lastSt = status;
-    REG_WRITE(kDumpCtrl, 0);
-    if (kPostUs) esp_rom_delay_us(kPostUs);
-    DPORT_REG_WRITE(DPORT_IRAM_DRAM_AHB_SEL_REG, owner);
-    REG_WRITE(kDumpBytes, bytes);
-    *startCyc = t0;
-    return (result & BIT(18)) && (status & 0x7fff) == n;
-}
-
-double unwrapUs(uint32_t c) {
-    if (c < g_lastCyc) g_hiCyc += 4294967296.0;
-    g_lastCyc = c;
-    return (g_hiCyc + (double)c) / (double)g_cpuMHz;
-}
-
-constexpr uint32_t kCohMax = 256;
-volatile bool g_cohOn = false;
-uint32_t g_cohTarget = 0;
-uint32_t g_cohK = 0;
-float g_cohSr = 0;
-float g_cohSi = 0;
-float g_cohF = 0;
-double g_cohT[kCohMax];
-float g_cohPh[kCohMax];
-float g_cohFr[kCohMax];
-float g_cohP[kCohMax];
-
-constexpr uint32_t pow2Ge(uint32_t v) {
-    uint32_t p = 1;
-    while (p < v) p <<= 1;
-    return p;
-}
-constexpr uint32_t kFftN = pow2Ge(2 * kGroups);
-constexpr float kChirpRate = (float)kBwHz * (float)kBwHz / (float)(1u << kSF);
-static_assert(kFftN <= 256, "fft size");
-float g_fftWr[kFftN / 2];
-float g_fftWi[kFftN / 2];
-uint16_t g_fftRev[kFftN];
-float g_refC[kGroups];
-float g_refS[kGroups];
-float g_fftRe[kFftN];
-float g_fftIm[kFftN];
-volatile bool g_estFft = false;
-volatile bool g_dnLimit = true;
-int g_fftSign = 0;
-float g_fftPeak = 0;
-
-void fftInit() {
-    for (uint32_t i = 0; i < kFftN / 2; i++) {
-        float a = -2.0f * (float)M_PI * (float)i / (float)kFftN;
-        g_fftWr[i] = cosf(a);
-        g_fftWi[i] = sinf(a);
+    uint32_t m0 = micros();
+    bool ok = chirpSendFrame(syms, (size_t)ns);
+    uint32_t m1 = micros();
+    if (ok) s_sent++;
+    else s_failed++;
+    if (!ok) {
+        Serial.printf("tx failed len=%u err=%s\n", (unsigned)n, chirpError());
+        return;
     }
-    uint32_t bits = 0;
-    while ((1u << bits) < kFftN) bits++;
-    for (uint32_t i = 0; i < kFftN; i++) {
-        uint32_t r = 0;
-        for (uint32_t b = 0; b < bits; b++)
-            if (i & (1u << b)) r |= 1u << (bits - 1 - b);
-        g_fftRev[i] = (uint16_t)r;
-    }
-    for (uint32_t m = 0; m < kGroups; m++) {
-        float tc = ((float)m - 0.5f * (float)(kGroups - 1)) / kDecRate;
-        float ph = (float)M_PI * kChirpRate * tc * tc;
-        g_refC[m] = cosf(ph);
-        g_refS[m] = sinf(ph);
+    double cycUs = (double)chirpFrameCycles() / (double)chirpCpuMHz();
+    double expUs = (double)chirpFrameMs((size_t)ns) * 1000.0;
+    double wallUs = (double)(m1 - m0);
+    s_wallErrSum += cycUs - expUs;
+    s_wallErrN++;
+    const ChirpStats& st = chirpLastStats();
+    if (st.maxLateUs > s_lateMaxAll) s_lateMaxAll = st.maxLateUs;
+    if (s_verbose) {
+        Serial.printf("tx sent len=%u syms=%d frame_ms=%.1f wall_us=%.0f cyc_minus_exp_us=%.1f\n", (unsigned)n, ns,
+                      chirpFrameMs((size_t)ns), wallUs, cycUs - expUs);
+        printStats("frame", st);
     }
 }
 
-void fftRun(float* re, float* im) {
-    for (uint32_t i = 0; i < kFftN; i++) {
-        uint32_t j = g_fftRev[i];
-        if (j > i) {
-            float t = re[i];
-            re[i] = re[j];
-            re[j] = t;
-            t = im[i];
-            im[i] = im[j];
-            im[j] = t;
-        }
-    }
-    for (uint32_t len = 2; len <= kFftN; len <<= 1) {
-        uint32_t half = len >> 1;
-        uint32_t step = kFftN / len;
-        for (uint32_t i = 0; i < kFftN; i += len) {
-            for (uint32_t k = 0; k < half; k++) {
-                float wr = g_fftWr[k * step];
-                float wi = g_fftWi[k * step];
-                uint32_t a = i + k;
-                uint32_t b = a + half;
-                float tr = re[b] * wr - im[b] * wi;
-                float ti = re[b] * wi + im[b] * wr;
-                re[b] = re[a] - tr;
-                im[b] = im[a] - ti;
-                re[a] += tr;
-                im[a] += ti;
-            }
-        }
-    }
+void printTotals() {
+    Serial.printf("tx st sent=%lu failed=%lu late_max_us=%.2f atten=%u beacon=%d rate_ms=%lu fixed=%d min_heap=%lu up_ms=%lu\n",
+                  (unsigned long)s_sent, (unsigned long)s_failed, s_lateMaxAll, (unsigned)chirpAtten(), (int)s_beaconOn,
+                  (unsigned long)s_beaconMs, (int)s_fixed, (unsigned long)ESP.getMinFreeHeap(), (unsigned long)millis());
 }
 
-float fftEst(const float* yr, const float* yi, bool tryDownchirp = true) {
-    float bestP = -1.0f;
-    float bestF = 0.0f;
-    int bestS = 0;
-    int sgMin = tryDownchirp ? -1 : 1;
-    for (int sg = 1; sg >= sgMin; sg -= 2) {
-        float fs = (float)sg;
-        for (uint32_t m = 0; m < kGroups; m++) {
-            g_fftRe[m] = yr[m] * g_refC[m] + fs * yi[m] * g_refS[m];
-            g_fftIm[m] = yi[m] * g_refC[m] - fs * yr[m] * g_refS[m];
-        }
-        for (uint32_t m = kGroups; m < kFftN; m++) {
-            g_fftRe[m] = 0.0f;
-            g_fftIm[m] = 0.0f;
-        }
-        fftRun(g_fftRe, g_fftIm);
-        uint32_t kb = 0;
-        float pb = -1.0f;
-        for (uint32_t k = 0; k < kFftN; k++) {
-            float p = g_fftRe[k] * g_fftRe[k] + g_fftIm[k] * g_fftIm[k];
-            if (p > pb) {
-                pb = p;
-                kb = k;
-            }
-        }
-        if (pb > bestP) {
-            uint32_t k0 = (kb + kFftN - 1) % kFftN;
-            uint32_t k2 = (kb + 1) % kFftN;
-            float a = sqrtf(g_fftRe[k0] * g_fftRe[k0] + g_fftIm[k0] * g_fftIm[k0]);
-            float b = sqrtf(pb);
-            float c = sqrtf(g_fftRe[k2] * g_fftRe[k2] + g_fftIm[k2] * g_fftIm[k2]);
-            float den = a - 2.0f * b + c;
-            float d = fabsf(den) > 1e-12f ? 0.5f * (a - c) / den : 0.0f;
-            if (d > 0.5f) d = 0.5f;
-            if (d < -0.5f) d = -0.5f;
-            float kk = (float)kb + d;
-            if (kk > (float)kFftN * 0.5f) kk -= (float)kFftN;
-            bestF = kk * kDecRate / (float)kFftN;
-            bestP = pb;
-            bestS = sg;
-        }
-    }
-    g_fftSign = bestS;
-    g_fftPeak = bestP;
-    return bestF;
+void printAppInfo() {
+    Serial.printf("dbg tx app sf=%u bw=%lu pre=%u sync=%u/%u cr=%u crc=%d ldro=%d max_syms=%d beacon_ms=%lu reset_reason=%d heap=%lu\n",
+                  (unsigned)kSF, (unsigned long)kBwHz, (unsigned)kPreamble, (unsigned)kSync0, (unsigned)kSync1, (unsigned)g_cr,
+                  (int)kCrc, (int)kLdro, kMaxSyms, (unsigned long)kBeaconMs, (int)esp_reset_reason(), (unsigned long)ESP.getFreeHeap());
 }
 
-constexpr uint32_t kIqMax = kCap;
-struct IqRec {
-    float scale;
-    int8_t v[2 * kGroups];
-};
-IqRec* g_iq[2] = {};
-uint32_t g_iqW = 0;
-inline IqRec& iqAt(uint32_t bank, uint32_t i) { return g_iq[bank][i]; }
-void* psAlloc(size_t bytes) { return heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); }
-bool iqAlloc() {
-    for (uint32_t k = 0; k < 2; k++) {
-        g_iq[k] = (IqRec*)psAlloc(kIqMax * sizeof(IqRec));
-        if (!g_iq[k]) return false;
-    }
-    return true;
-}
-IqRec g_iqPend[16];
-IqRec g_iqLast;
-
-void IRAM_ATTR iqPack(const float* yr, const float* yi) {
-    float peak = 1e-9f;
-    for (uint32_t m = 0; m < kGroups; m++) {
-        float ar = __builtin_fabsf(yr[m]);
-        float ai = __builtin_fabsf(yi[m]);
-        if (ar > peak) peak = ar;
-        if (ai > peak) peak = ai;
-    }
-    float g = 127.0f / peak;
-    g_iqLast.scale = peak * (1.0f / 127.0f);
-    for (uint32_t m = 0; m < kGroups; m++) {
-        float r = yr[m] * g;
-        float i = (kInvert ? -yi[m] : yi[m]) * g;
-        g_iqLast.v[2 * m] = (int8_t)(int)(r >= 0.0f ? r + 0.5f : r - 0.5f);
-        g_iqLast.v[2 * m + 1] = (int8_t)(int)(i >= 0.0f ? i + 0.5f : i - 0.5f);
-    }
-}
-
-void estimate(float* fe, float* pw) {
-    static_assert(kMixN == 8 && kDec == 16, "estimate mixer");
-    constexpr float kH = 0.70710678f;
-    float yr[kGroups];
-    float yi[kGroups];
-    for (uint32_t m = 0; m < kGroups; m++) {
-        const volatile uint32_t* s = kSamples + kDec * m;
-        int32_t xr[8];
-        int32_t xi[8];
-        for (uint32_t q = 0; q < 8; q++) {
-            uint32_t w0 = s[q];
-            uint32_t w1 = s[q + 8];
-            xr[q] = ((int32_t)(w0 << 22) >> 22) + ((int32_t)(w1 << 22) >> 22);
-            int32_t qq = ((int32_t)(w0 << 12) >> 22) + ((int32_t)(w1 << 12) >> 22);
-            xi[q] = kNegQ ? -qq : qq;
-        }
-        yr[m] = (float)(xr[0] - xr[4] + xi[2] - xi[6]) + kH * (float)(xr[1] - xr[3] - xr[5] + xr[7] + xi[1] + xi[3] - xi[5] - xi[7]);
-        yi[m] = (float)(xr[6] - xr[2] + xi[0] - xi[4]) + kH * (float)(-xr[1] - xr[3] + xr[5] + xr[7] + xi[1] - xi[3] - xi[5] + xi[7]);
-    }
-    float zr = 0;
-    float zi = 0;
-    float pe = 0;
-    for (uint32_t m = 0; m < kGroups; m++) {
-        pe += yr[m] * yr[m] + yi[m] * yi[m];
-        if (m) {
-            zr += yr[m] * yr[m - 1] + yi[m] * yi[m - 1];
-            zi += yi[m] * yr[m - 1] - yr[m] * yi[m - 1];
-        }
-    }
-    float th = atan2f(zi, zr);
-    if (g_cohOn) {
-        float sr = 0;
-        float si = 0;
-        for (uint32_t m = 0; m < kGroups; m++) {
-            float c = cosf(th * (float)m);
-            float sn = -sinf(th * (float)m);
-            sr += yr[m] * c - yi[m] * sn;
-            si += yr[m] * sn + yi[m] * c;
-        }
-        g_cohSr = sr;
-        g_cohSi = si;
-        g_cohF = th * kDecRate / (2.0f * (float)M_PI);
-    }
-    if (g_state != kBoot) iqPack(yr, yi);
-    bool tryDown = !(g_dnLimit && g_state == kRec && g_recCount > 30);
-    float f = g_estFft ? fftEst(yr, yi, tryDown) : th * kDecRate / (2.0f * (float)M_PI);
-    *fe = kInvert ? -f : f;
-    *pw = pe / (float)kGroups / (float)(kDec * kDec);
-}
-
-float medianOf(float* a, uint32_t n) {
-    for (uint32_t i = 1; i < n; i++) {
-        float v = a[i];
-        uint32_t j = i;
-        while (j > 0 && a[j - 1] > v) {
-            a[j] = a[j - 1];
-            j--;
-        }
-        a[j] = v;
-    }
-    return a[n / 2];
-}
-
-void printPayload(const uint8_t* p, unsigned n) {
-    Serial.print(" text=\"");
-    for (unsigned i = 0; i < n; i++) Serial.write((p[i] >= 32 && p[i] < 127) ? p[i] : '.');
-    Serial.print("\" hex=");
-    for (unsigned i = 0; i < n; i++) Serial.printf("%02x", p[i]);
-}
-
-void printBurstStats(const lb::Burst* bs, uint32_t n, float thr) {
-    double dtMin = 1e9, dtMax = 0, dtSum = 0;
-    float pMin = 1e30f, pMax = 0, pSum = 0, fMin = 1e30f, fMax = -1e30f;
-    uint32_t below = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        const lb::Burst& x = bs[i];
-        if (x.p < pMin) pMin = x.p;
-        if (x.p > pMax) pMax = x.p;
-        if (x.f < fMin) fMin = x.f;
-        if (x.f > fMax) fMax = x.f;
-        pSum += x.p;
-        if (x.p < thr) below++;
-        if (i) {
-            double dt = x.t - bs[i - 1].t;
-            if (dt < dtMin) dtMin = dt;
-            if (dt > dtMax) dtMax = dt;
-            dtSum += dt;
-        }
-    }
-    double dtMean = n > 1 ? dtSum / (n - 1) : 0;
-    Serial.printf("dbg bursts n=%lu span_us=%.0f dt_min=%.1f dt_mean=%.1f dt_max=%.1f p_min=%.3g p_mean=%.3g p_max=%.3g below_thr=%lu f_min=%.0f f_max=%.0f\n",
-                  (unsigned long)n, n ? (double)(bs[n - 1].t - bs[0].t) : 0.0, dtMin, dtMean, dtMax, pMin,
-                  n ? pSum / n : 0.0f, pMax, (unsigned long)below, fMin, fMax);
-    uint32_t gaps = 0;
-    Serial.print("dbg gaps(idx:dt_us):");
-    for (uint32_t i = 1; i < n; i++) {
-        double dt = bs[i].t - bs[i - 1].t;
-        if (dt > 1.6 * dtMean) {
-            gaps++;
-            if (gaps <= 12) Serial.printf(" %lu:%.0f", (unsigned long)i, dt);
-        }
-    }
-    Serial.printf(" total=%lu\n", (unsigned long)gaps);
-}
-
-void dumpBursts(const lb::Burst* bs, uint32_t n) {
-    Serial.printf("BURST_BEGIN id=%lu n=%lu ts=%.1f fc=%.1f\n", (unsigned long)g_frameId, (unsigned long)n, g_res->tsUs, g_res->fcHz);
-    for (uint32_t i = 0; i < n; i++)
-        Serial.printf("B,%lu,%.1f,%.0f,%.5g\n", (unsigned long)i, bs[i].t, bs[i].f, bs[i].p);
-    Serial.println("BURST_END");
-}
-
-constexpr int kStepSym = kLdro ? 4 : 1;
-constexpr int kCand = (1 << kSF) / kStepSym;
-constexpr int kSymOff = kLdro ? 1 : 0;
-constexpr uint32_t kDcFft = 64;
-static_assert(kSF == 7 && kBwHz == 500000 && kLdro, "dechirp decoder supports sf7 bw500k ldro");
-constexpr int kDcMaxSym = lb::kMaxSym;
-float g_dcWr[kDcFft];
-float g_dcWi[kDcFft];
-uint8_t g_dcRev[kDcFft];
-
-struct DcSeg {
-    int lo;
-    int hi;
-    float d;
-};
-
-void dcInit() {
-    for (uint32_t i = 0; i < kDcFft; i++) {
-        float a = -2.0f * (float)M_PI * (float)i / (float)kDcFft;
-        g_dcWr[i] = cosf(a);
-        g_dcWi[i] = sinf(a);
-        uint32_t r = 0;
-        for (uint32_t b = 0; b < 6; b++)
-            if (i & (1u << b)) r |= 1u << (5 - b);
-        g_dcRev[i] = (uint8_t)r;
-    }
-}
-
-void IRAM_ATTR dcFft(float* re, float* im) {
-    for (uint32_t i = 0; i < kDcFft; i++) {
-        uint32_t j = g_dcRev[i];
-        if (j > i) {
-            float t = re[i];
-            re[i] = re[j];
-            re[j] = t;
-            t = im[i];
-            im[i] = im[j];
-            im[j] = t;
-        }
-    }
-    for (uint32_t len = 2; len <= kDcFft; len <<= 1) {
-        uint32_t half = len >> 1;
-        uint32_t step = kDcFft / len;
-        for (uint32_t k = 0; k < half; k++) {
-            float wr = g_dcWr[k * step];
-            float wi = g_dcWi[k * step];
-            for (uint32_t a = k; a < kDcFft; a += len) {
-                uint32_t b = a + half;
-                float tr = re[b] * wr - im[b] * wi;
-                float ti = re[b] * wi + im[b] * wr;
-                re[b] = re[a] - tr;
-                im[b] = im[a] - ti;
-                re[a] += tr;
-                im[a] += ti;
-            }
-        }
-    }
-}
-
-bool dcSeg(float tb, float w0, float T, DcSeg* g) {
-    float half = 0.5f * (float)(kGroups - 1);
-    g->d = w0 - tb;
-    g->lo = (int)ceilf(g->d + half);
-    g->hi = (int)ceilf(g->d + T + half);
-    if (g->lo < 0) g->lo = 0;
-    if (g->hi > (int)kGroups) g->hi = kGroups;
-    return g->hi - g->lo >= 4;
-}
-
-void IRAM_ATTR dcBase(const IqRec& q, const DcSeg& g, float T, float fc, int sym, float* re, float* im) {
-    const float slope = (float)kBwHz / T / kDecRate;
-    float u = ((float)g.lo - 0.5f * (float)(kGroups - 1) - g.d) / T;
-    float f0 = ((float)kBwHz * (u + (float)sym / (float)(1 << kSF) - 0.5f) + fc) / kDecRate;
-    float a = 2.0f * (float)M_PI * (f0 + 0.5f * slope);
-    float b = 2.0f * (float)M_PI * slope;
-    float wr = cosf(a);
-    float wi = -sinf(a);
-    float dr = cosf(b);
-    float di = -sinf(b);
-    float zr = q.scale;
-    float zi = 0.0f;
-    for (int m = g.lo; m < g.hi; m++) {
-        float x = (float)q.v[2 * m];
-        float y = (float)q.v[2 * m + 1];
-        re[m] = x * zr - y * zi;
-        im[m] = x * zi + y * zr;
-        float t = zr * wr - zi * wi;
-        zi = zr * wi + zi * wr;
-        zr = t;
-        t = wr * dr - wi * di;
-        wi = wr * di + wi * dr;
-        wr = t;
-    }
-}
-
-float dcSplit(const float* re, const float* im, const DcSeg& g, float mwr, int tw) {
-    int mw = (int)ceilf(mwr);
-    float cr = cosf((float)M_PI * mwr);
-    float ci = -sinf((float)M_PI * mwr);
-    float ar = 0, ai = 0, br = 0, bi = 0;
-    for (int m = g.lo; m < g.hi; m++) {
-        uint32_t k = (uint32_t)(tw * m) & (kDcFft - 1);
-        float pr = re[m] * g_dcWr[k] - im[m] * g_dcWi[k];
-        float pi = re[m] * g_dcWi[k] + im[m] * g_dcWr[k];
-        if (m < mw) {
-            ar += pr;
-            ai += pi;
-        } else if (m & 1) {
-            br -= pr;
-            bi -= pi;
+bool handleCmd(char* s) {
+    char* sp = strchr(s, ' ');
+    size_t cl = sp ? (size_t)(sp - s) : strlen(s);
+    char* arg = sp ? sp + 1 : s + cl;
+    auto is = [&](const char* w) { return cl == strlen(w) && !strncmp(s, w, cl); };
+    if (is("i")) {
+        printAppInfo();
+        chirpPrintInfo();
+    } else if (is("j")) {
+        unsigned n = (unsigned)atoi(arg);
+        if (n == 0) n = 20;
+        ChirpStats st;
+        if (chirpMeasureJitter(n, st)) {
+            char lab[24];
+            snprintf(lab, sizeof(lab), "jitter%u", n);
+            printStats(lab, st);
         } else {
-            br += pr;
-            bi += pi;
+            Serial.printf("dbg tx jitter failed: %s\n", chirpError());
         }
-    }
-    float sr = ar + cr * br - ci * bi;
-    float si = ai + cr * bi + ci * br;
-    return sr * sr + si * si;
-}
-
-float dcPreamble(const Job& jb, float ts, float T, float fc) {
-    float re[kGroups];
-    float im[kGroups];
-    float score = 0;
-    uint32_t first = 0;
-    float half = 0.5f * (float)(kGroups - 1);
-    for (int j = 1; j < (int)kPreamble + 2; j++) {
-        int sym = j == (int)kPreamble ? kSync0 : j == (int)kPreamble + 1 ? kSync1 : 0;
-        float w0 = ts + (float)j * T;
-        while (first < jb.iqN && w0 - jb.b[first].t > half) first++;
-        for (uint32_t i = first; i < jb.iqN; i++) {
-            if (w0 - jb.b[i].t + T < -half) break;
-            DcSeg g;
-            if (!dcSeg(jb.b[i].t, w0, T, &g)) continue;
-            dcBase(iqAt(jb.iqBank, i), g, T, fc, sym, re, im);
-            float mwr = half + g.d + (1.0f - (float)sym / (float)(1 << kSF)) * T;
-            score += dcSplit(re, im, g, mwr, 0);
+    } else if (is("bench")) {
+        bool was = s_beaconOn;
+        s_beaconOn = false;
+        chirpBench();
+        s_beaconOn = was;
+        s_lastBeacon = millis();
+    } else if (is("b")) {
+        s_beaconOn = !s_beaconOn;
+        Serial.printf("tx beacon=%d\n", (int)s_beaconOn);
+    } else if (is("rate") && *arg) {
+        s_beaconMs = (uint32_t)atoi(arg);
+        if (s_beaconMs < 150) s_beaconMs = 150;
+        Serial.printf("tx rate_ms=%lu\n", (unsigned long)s_beaconMs);
+    } else if (is("fix") && *arg) {
+        strncpy(s_fixText, arg, sizeof(s_fixText) - 1);
+        s_fixText[sizeof(s_fixText) - 1] = 0;
+        s_fixed = true;
+        Serial.printf("tx fixed=\"%s\"\n", s_fixText);
+    } else if (is("nofix")) {
+        s_fixed = false;
+        Serial.println("tx fixed off");
+    } else if (is("sym")) {
+        uint16_t syms[kMaxSyms];
+        int ns = 0;
+        char* tok = strtok(arg, " ,");
+        while (tok && ns < kMaxSyms) {
+            syms[ns++] = (uint16_t)(atoi(tok) & ((1 << kSF) - 1));
+            tok = strtok(nullptr, " ,");
         }
-    }
-    return score;
-}
-
-bool dcSymbol(const Job& jb, float w0, float T, float fc, uint32_t* first, uint16_t* sym, float* ratio) {
-    float e[kCand];
-    float re[kGroups];
-    float im[kGroups];
-    float xr[kDcFft];
-    float xi[kDcFft];
-    float half = 0.5f * (float)(kGroups - 1);
-    for (int c = 0; c < kCand; c++) e[c] = 0.0f;
-    while (*first < jb.iqN && w0 - jb.b[*first].t > half) (*first)++;
-    bool any = false;
-    for (uint32_t i = *first; i < jb.iqN; i++) {
-        if (w0 - jb.b[i].t + T < -half) break;
-        DcSeg g;
-        if (!dcSeg(jb.b[i].t, w0, T, &g)) continue;
-        any = true;
-        dcBase(iqAt(jb.iqBank, i), g, T, fc, kSymOff, re, im);
-        memset(xr, 0, sizeof(xr));
-        memset(xi, 0, sizeof(xi));
-        for (int m = g.lo; m < g.hi; m++) {
-            xr[m] = re[m];
-            xi[m] = im[m];
+        if (ns == 0) {
+            Serial.println("tx sym needs values");
+            return true;
         }
-        dcFft(xr, xi);
-        for (int c = 0; c < kCand; c++) {
-            float mwr = half + g.d + (1.0f - (float)(c * kStepSym + kSymOff) / (float)(1 << kSF)) * T;
-            int mw = (int)ceilf(mwr);
-            if (mw >= g.hi) {
-                e[c] += xr[c] * xr[c] + xi[c] * xi[c];
-            } else if (mw <= g.lo) {
-                int k = c + (int)kDcFft / 2;
-                e[c] += xr[k] * xr[k] + xi[k] * xi[k];
-            } else {
-                e[c] += dcSplit(re, im, g, mwr, c);
-            }
+        uint32_t m0 = micros();
+        bool ok = chirpSendFrame(syms, (size_t)ns);
+        uint32_t m1 = micros();
+        Serial.printf("tx raw %s syms=%d wall_us=%lu\n", ok ? "sent" : "failed", ns, (unsigned long)(m1 - m0));
+        if (ok && s_verbose) printStats("raw", chirpLastStats());
+    } else if (is("cr") && *arg) {
+        int v = atoi(arg);
+        if (v >= 1 && v <= 4) {
+            g_cr = (uint8_t)v;
+            Serial.printf("tx cr=4/%d\n", 4 + v);
+        } else {
+            Serial.println("tx cr needs 1..4");
         }
-    }
-    if (!any) {
-        *sym = 0;
-        *ratio = -1.0f;
+    } else if (is("cw") && *arg) {
+        bool on = atoi(arg) != 0;
+        if (on) s_beaconOn = false;
+        bool ok = chirpCw(on);
+        Serial.printf("tx cw=%d %s\n", (int)on, ok ? "ok" : "failed");
+    } else if (is("att")) {
+        if (*arg) {
+            int v = atoi(arg);
+            if (v < 0) v = 0;
+            if (v > 255) v = 255;
+            bool ok = chirpSetAtten((uint8_t)v);
+            Serial.printf("tx atten=%u %s\n", (unsigned)chirpAtten(), ok ? "ok" : "failed");
+        } else {
+            Serial.printf("tx atten=%u\n", (unsigned)chirpAtten());
+        }
+        s_lastBeacon = millis();
+    } else if (is("v")) {
+        s_verbose = !s_verbose;
+        Serial.printf("tx verbose=%d\n", (int)s_verbose);
+    } else if (is("st")) {
+        printTotals();
+    } else {
         return false;
     }
-    int best = 0;
-    for (int c = 1; c < kCand; c++)
-        if (e[c] > e[best]) best = c;
-    float second = 1e-9f;
-    for (int c = 0; c < kCand; c++)
-        if (c != best && e[c] > second) second = e[c];
-    *sym = (uint16_t)(best * kStepSym + kSymOff);
-    *ratio = e[best] / second;
     return true;
 }
-
-bool dcDecode(const Job& jb, lb::Result* r) {
-    static const float kRatios[] = {1.0f, 1.1f, 1.25f, 1.5f, 1.8f};
-    static const float kNudge[] = {0.0f, 3000.0f, -3000.0f};
-    static uint16_t hard[kDcMaxSym];
-    static float ratio[kDcMaxSym];
-    static uint8_t bad[kDcMaxSym];
-    if (r->fcM < 8 || r->tdatUs <= 0.0f || jb.iqN < 16) return false;
-    float T = (float)(1 << kSF) / (float)kBwHz * 1e6f;
-    float off = 0;
-    float top = -1.0f;
-    for (int k = -10; k <= 12; k++) {
-        float e = 1000.0f * (float)k;
-        float sc = dcPreamble(jb, r->tsUs, T, r->fcHz + e);
-        if (sc > top) {
-            top = sc;
-            off = e;
-        }
-    }
-    float tEnd = jb.b[jb.iqN - 1].t;
-    for (float nudge : kNudge) {
-        float fc = r->fcHz + off + nudge;
-        uint32_t first = 0;
-        int count = 0;
-        int total = 8;
-        bool header = false;
-        lb::Header h = {};
-        while (count < total && r->tdatUs + (float)count * T < tEnd) {
-            dcSymbol(jb, r->tdatUs + (float)count * T, T, fc, &first, &hard[count], &ratio[count]);
-            count++;
-            if (count == 8 && !header) {
-                for (float rt : kRatios) {
-                    uint8_t extra[8];
-                    for (int i = 0; i < 8; i++) bad[i] = ratio[i] < rt ? 1 : 0;
-                    if (lb::decodeHeader(hard, bad, 8, kSF, &h, extra)) {
-                        header = true;
-                        break;
-                    }
-                }
-                if (!header) break;
-                unsigned rows = kLdro ? kSF - 2u : (unsigned)kSF;
-                unsigned have = kSF - 7u;
-                unsigned need = h.length * 2u + (h.crc ? 4u : 0u);
-                unsigned blocks = need > have ? (need - have + rows - 1u) / rows : 0u;
-                total = 8 + (int)(blocks * (4u + h.cr));
-                if (total > kDcMaxSym) total = kDcMaxSym;
-            }
-        }
-        if (!header) continue;
-        r->headerOk = true;
-        r->header = h;
-        if (count < total) continue;
-        for (float rt : kRatios) {
-            for (int i = 0; i < count; i++) bad[i] = ratio[i] < rt ? 1 : 0;
-            lb::Header out = {};
-            bool hok = false;
-            if (lb::decodeCodec(hard, bad, count, kSF, kLdro, &out, r->payload, &hok) && (out.crc || (rt == 1.0f && nudge == 0.0f))) {
-                r->ok = true;
-                r->header = out;
-                r->usedRatio = rt;
-                r->fcHz = fc;
-                r->symbolCount = count;
-                for (int i = 0; i < count; i++) {
-                    r->symbols[i] = hard[i];
-                    r->symBad[i] = bad[i];
-                }
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-bool runDecoders(const Job& jb, float* syncMs, float* dcMs) {
-    uint32_t t0 = micros();
-    bool synced = lb::syncFrame(jb.b, (int)jb.n, jb.thr, g_prm, g_res, g_scratch);
-    uint32_t t1 = micros();
-    bool ok = synced && dcDecode(jb, g_res);
-    *syncMs = (float)(t1 - t0) / 1000.0f;
-    *dcMs = (float)(micros() - t1) / 1000.0f;
-    return ok;
-}
-
-void decodeJob(const Job& jb) {
-    uint32_t n = jb.n;
-    float thr = jb.thr;
-    if (!g_terse) {
-        Serial.printf("dbg FRAME %lu up_ms=%lu why=%s n=%lu rec=%lu quiet=%lu thr=%.3g pp=%.3g fc_park=%.0f heap=%lu\n",
-                      (unsigned long)jb.frameId, (unsigned long)millis(), jb.why, (unsigned long)n, (unsigned long)jb.rec,
-                      (unsigned long)jb.quiet, thr, jb.pp, jb.fc, (unsigned long)ESP.getFreeHeap());
-        printBurstStats(jb.b, n, thr);
-    }
-    uint32_t t0 = micros();
-    float syncMs = 0;
-    float dcMs = 0;
-    bool ok = runDecoders(jb, &syncMs, &dcMs);
-    uint32_t dt = micros() - t0;
-    if (g_res->headerOk) g_hdrOk++;
-    if (g_res->headerOk && g_res->fcHz != 0.0f) g_fc = g_fc == 0.0f ? g_res->fcHz : 0.8f * g_fc + 0.2f * g_res->fcHz;
-    if (!g_terse) {
-        Serial.printf("dbg fit fc=%.1f fc_med=%.1f fc_cnt=%d/%d ts_us=%.1f td_us=%.1f first_idx=%d sync_cost0=%.4g sync_cost=%.4g res_slope_hz_per_sym=%.2f res_icpt=%.1f res_n=%d tdat_us=%.1f decode_us=%lu\n",
-                      g_res->fcHz, g_res->fcMedian, g_res->fcCnt, g_res->fcM, g_res->tsUs, g_res->tdUs, g_res->firstIdx,
-                      g_res->syncCost0, g_res->syncCost, g_res->resSlope, g_res->resIcpt, g_res->resN, g_res->tdatUs, (unsigned long)dt);
-        Serial.print("dbg seg(j:n,mean,rms):");
-        for (int j = 0; j < 13; j++) Serial.printf(" %d:%u,%.0f,%.0f", j, (unsigned)g_res->segN[j], g_res->segMean[j], g_res->segRms[j]);
-        Serial.println();
-    }
-    if (!g_terse) {
-        int sc = g_res->symbolCount;
-        int ens = 0;
-        const char* src = "none";
-        char text[64];
-        text[0] = 0;
-        unsigned cr = g_res->headerOk ? g_res->header.cr : 4;
-        if (g_expSet) {
-            ens = loraEncode((const uint8_t*)g_expText, (unsigned)strlen(g_expText), kSF, cr, true, kLdro, g_exp, 900);
-            src = "fixed";
-            strncpy(text, g_expText, sizeof(text) - 1);
-            text[sizeof(text) - 1] = 0;
-        } else if (ok) {
-            ens = loraEncode(g_res->payload, g_res->header.length, kSF, g_res->header.cr, g_res->header.crc, kLdro, g_exp, 900);
-            src = "decoded";
-        } else if (g_haveN || g_res->headerOk) {
-            int best = 1 << 30;
-            uint16_t tmp[900];
-            uint32_t lim = g_haveN ? g_lastN + 60 : 999;
-            for (uint32_t cn = g_haveN ? g_lastN : 0; cn <= lim; cn++) {
-                char cand[24];
-                int cl = snprintf(cand, sizeof(cand), "LORA %lu", (unsigned long)cn);
-                if (g_res->headerOk && cl != (int)g_res->header.length) continue;
-                int tn = loraEncode((const uint8_t*)cand, (unsigned)cl, kSF, cr, true, kLdro, tmp, 900);
-                if (tn < 0) continue;
-                int cmp = tn < sc ? tn : sc;
-                if (cmp <= 0) continue;
-                int s2 = 0;
-                for (int i = 0; i < cmp; i++) s2 += abs(circErr(g_res->symbols[i], tmp[i], 1 << kSF));
-                int score = s2 * 1000 / cmp;
-                if (score < best) {
-                    best = score;
-                    memcpy(g_exp, tmp, (size_t)tn * sizeof(uint16_t));
-                    ens = tn;
-                    strcpy(text, cand);
-                }
-            }
-            if (ens) src = best <= 3000 ? "guess" : "guess_weak";
-        }
-        Serial.print("dbg syms:");
-        for (int i = 0; i < sc; i++) {
-            if (lb::symIsBad(g_res, i)) Serial.print(" x");
-            else Serial.printf(" %u", (unsigned)g_res->symbols[i]);
-        }
-        Serial.println();
-        if (ens > 0) {
-            Serial.printf("dbg exp src=%s text=\"%s\" exp_syms=%d rx_syms=%d:", src, text, ens, sc);
-            for (int i = 0; i < ens; i++) Serial.printf(" %u", (unsigned)g_exp[i]);
-            Serial.println();
-            int cmp = ens < sc ? ens : sc;
-            int N = 1 << kSF;
-            double se = 0, sq = 0, sx = 0, sxx = 0, sxe = 0, hq = 0, pq = 0;
-            int nz = 0, mx = 0, hn = 0, pn = 0;
-            Serial.print("dbg err:");
-            for (int i = 0; i < cmp; i++) {
-                if (lb::symIsBad(g_res, i)) {
-                    Serial.print(" x");
-                    continue;
-                }
-                int e = circErr(g_res->symbols[i], g_exp[i], N);
-                Serial.printf(" %d", e);
-                se += e;
-                sq += (double)e * e;
-                sx += i;
-                sxx += (double)i * i;
-                sxe += (double)i * e;
-                if (e) nz++;
-                if (abs(e) > mx) mx = abs(e);
-                if (i < 8) {
-                    hq += (double)e * e;
-                    hn++;
-                } else {
-                    pq += (double)e * e;
-                    pn++;
-                }
-                int hi = e < -5 ? 0 : (e > 5 ? 10 : e + 5);
-                g_errHist[hi]++;
-                g_errSum += e;
-                g_errSq += (double)e * e;
-                g_errCnt++;
-            }
-            Serial.println();
-            double den = cmp * sxx - sx * sx;
-            double slope = cmp > 2 && den > 1e-9 ? (cmp * sxe - sx * se) / den : 0.0;
-            Serial.printf("dbg errsum src=%s cmp=%d mean=%.3f rms=%.3f nz=%d maxabs=%d slope_per_sym=%.4f hdr_rms=%.3f pay_rms=%.3f%s\n", src, cmp,
-                          cmp ? se / cmp : 0.0, cmp ? sqrt(sq / cmp) : 0.0, nz, mx, slope, hn ? sqrt(hq / hn) : 0.0,
-                          pn ? sqrt(pq / pn) : 0.0, ens != sc ? " SYMCOUNT_MISMATCH" : "");
-            if (g_symTable) {
-                Serial.println("S,idx,rx,exp,err");
-                for (int i = 0; i < cmp; i++)
-                    Serial.printf("S,%d,%u,%u,%d\n", i, (unsigned)g_res->symbols[i], (unsigned)g_exp[i], circErr(g_res->symbols[i], g_exp[i], N));
-            }
-        }
-    }
-    float gdb = (float)jb.gain * 10.0f * log10f(kAgcStepRatio);
-    float rssi = jb.ps > 0.0f ? 10.0f * log10f(jb.ps) - gdb + kRssiOffsetDb : -999.0f;
-    float rssiPk = jb.pk > 0.0f ? 10.0f * log10f(jb.pk) - gdb + kRssiOffsetDb : -999.0f;
-    float nfl = jb.pn > 0.0f ? 10.0f * log10f(jb.pn) - gdb + kRssiOffsetDb : -999.0f;
-    float sn = jb.ps - jb.pn;
-    float snr = (jb.pn > 0.0f && sn > 0.0f) ? 10.0f * log10f(sn / jb.pn) : -99.0f;
-    if (ok) {
-        g_framesOk++;
-        Serial.printf("rx ok len=%u cr=%u crc=%d corrected=%u fc=%.0f bursts=%lu syms=%d era=%d decode_ms=%.1f",
-                      (unsigned)g_res->header.length, (unsigned)g_res->header.cr, (int)g_res->header.crc,
-                      (unsigned)g_res->header.corrected, g_res->fcHz, (unsigned long)n, g_res->symbolCount, lb::eraCount(g_res),
-                      dt / 1000.0f);
-        Serial.printf(" ratio=%.2f sync_ms=%.1f dc_ms=%.1f", (double)g_res->usedRatio, syncMs, dcMs);
-        printPayload(g_res->payload, g_res->header.length);
-        Serial.println();
-        Serial.printf("rx tel rssi=%.1f rssi_pk=%.1f noise=%.1f snr=%.1f gain=%d\n", rssi, rssiPk, nfl, snr, jb.gain);
-        if (g_res->header.length >= 6 && g_res->header.length < 20 && !memcmp(g_res->payload, "LORA ", 5)) {
-            char nb[24];
-            memcpy(nb, g_res->payload + 5, g_res->header.length - 5);
-            nb[g_res->header.length - 5] = 0;
-            g_lastN = strtoul(nb, nullptr, 10);
-            g_haveN = true;
-        }
-    } else {
-        g_framesBad++;
-        Serial.printf("rx tel rssi=%.1f rssi_pk=%.1f noise=%.1f snr=%.1f gain=%d\n", rssi, rssiPk, nfl, snr, jb.gain);
-        Serial.printf("rx fail header=%d len=%u cr=%u crc=%d corrected=%u bursts=%lu syms=%d era=%d decode_ms=%.1f", (int)g_res->headerOk,
-                      g_res->headerOk ? (unsigned)g_res->header.length : 0u, g_res->headerOk ? (unsigned)g_res->header.cr : 0u,
-                      g_res->headerOk ? (int)g_res->header.crc : 0, g_res->headerOk ? (unsigned)g_res->header.corrected : 0u,
-                      (unsigned long)n, g_res->symbolCount, lb::eraCount(g_res), dt / 1000.0f);
-        Serial.printf(" sync_ms=%.1f dc_ms=%.1f\n", syncMs, dcMs);
-    }
-    if (g_dumpNext || g_dumpAll) {
-        g_dumpNext = false;
-        dumpBursts(jb.b, n);
-    }
-}
-
-void printStatus(bool full);
-void printInfo();
-
-void cohReport() {
-    uint32_t n = g_cohK;
-    double c = 0, sn = 0, dts = 0, dtmin = 1e18, dtmax = 0, ps = 0, fs = 0, fq = 0;
-    uint32_t m = 0;
-    for (uint32_t i = 0; i + 1 < n; i++) {
-        double dt = g_cohT[i + 1] - g_cohT[i];
-        double f = 0.5 * ((double)g_cohFr[i] + (double)g_cohFr[i + 1]);
-        double res = (double)g_cohPh[i + 1] - (double)g_cohPh[i] - 2.0 * M_PI * f * dt * 1e-6;
-        c += cos(res);
-        sn += sin(res);
-        dts += dt;
-        if (dt < dtmin) dtmin = dt;
-        if (dt > dtmax) dtmax = dt;
-        ps += g_cohP[i];
-        fs += g_cohFr[i];
-        fq += (double)g_cohFr[i] * g_cohFr[i];
-        m++;
-    }
-    if (!m) {
-        Serial.println("coh no data");
-        return;
-    }
-    double R = sqrt(c * c + sn * sn) / m;
-    double ang = atan2(sn, c);
-    double sd = R > 1e-9 ? sqrt(-2.0 * log(R)) * 180.0 / M_PI : 180.0;
-    double dtm = dts / m;
-    double fm = fs / m;
-    double fsd = sqrt(fmax(fq / m - fm * fm, 0.0));
-    Serial.printf("coh pairs=%lu dt_us=%.1f/%.1f/%.1f R=%.3f res_sd_deg=%.1f res_mean_deg=%.1f df_hz=%.1f f_mean=%.0f f_sd=%.1f p_mean=%.4g\n",
-                  (unsigned long)m, dtm, dtmin, dtmax, R, sd, ang * 180.0 / M_PI, ang / (2.0 * M_PI * dtm * 1e-6), fm, fsd, ps / m);
-}
-
-void zeroStats() {
-    memset(g_errHist, 0, sizeof(g_errHist));
-    g_errSum = 0;
-    g_errSq = 0;
-    g_errCnt = 0;
-    g_framesOk = 0;
-    g_framesBad = 0;
-    g_hdrOk = 0;
-    g_drops = 0;
-    Serial.println("dbg cmd stats zeroed");
-}
-
-void readSerial() {
-    while (!g_cmdReady && Serial.available()) {
-        int c = Serial.read();
-        if (c == '\n' || c == '\r') {
-            if (g_cmdLen) {
-                g_cmd[g_cmdLen] = 0;
-                g_cmdLen = 0;
-                if (!strcmp(g_cmd, "st")) printStatus(true);
-                else if (!strcmp(g_cmd, "i")) printInfo();
-                else if (!strcmp(g_cmd, "z")) zeroStats();
-                else {
-                    memcpy(g_cmdRun, g_cmd, strlen(g_cmd) + 1);
-                    g_cmdReady = true;
-                }
-            }
-        } else if (g_cmdLen < sizeof(g_cmd) - 1) {
-            g_cmd[g_cmdLen++] = (char)c;
-        }
-    }
-}
-
-void agcFlush() {
-    if (!g_agcMsgPending) return;
-    g_agcMsgPending = false;
-    int gain = g_agcMsgGain;
-    int why = g_agcMsgWhy;
-    float pp = g_agcMsgPp;
-    const char* w = why == 1 ? "low" : why == 2 ? "high" : "sat";
-    Serial.printf("agc gain=%d pp=%.4g why=%s\n", gain, (double)pp, w);
-}
-
-void decodeTask(void*) {
-    for (;;) {
-        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5)) == 0) {
-            agcFlush();
-            readSerial();
-            if (g_state != kRec && millis() - g_lastStatus >= kStatusMs) {
-                g_lastStatus = millis();
-                printStatus(false);
-            }
-            continue;
-        }
-        decodeJob(g_job);
-        g_decBusy = false;
-        readSerial();
-        vTaskDelay(1);
-    }
-}
-
-void agcTick();
-
-void finishFrame(const char* why) {
-    uint32_t n = g_recCount > g_quiet ? g_recCount - g_quiet : 0;
-    g_state = kIdle;
-    g_run = 0;
-    if (n < kMinBursts) {
-        g_shortFrames++;
-        return;
-    }
-    float psig = g_pp;
-    float ppk = 0.0f;
-    float pnoise = g_pn;
-    {
-        double sum = 0;
-        uint32_t cnt = 0;
-        uint32_t e = n > 10 ? n - 10 : n;
-        for (uint32_t i = 10 < e ? 10 : 0; i < e; i++) {
-            sum += g_bursts[i].p;
-            if (g_bursts[i].p > ppk) ppk = g_bursts[i].p;
-            cnt++;
-        }
-        if (cnt) psig = (float)(sum / (double)cnt);
-        if (cnt) g_pp += 0.2f * ((float)(sum / (double)cnt) - g_pp);
-        g_thr = sqrtf(g_pn * g_pp);
-        if (g_agcOn) agcTick();
-    }
-    g_frameId++;
-    if (g_decBusy) {
-        g_drops++;
-        return;
-    }
-    g_job = {g_bursts, n, g_recCount, g_quiet, g_thr, g_pp, g_fc, psig, pnoise, ppk, g_manualGain, g_frameId, why, g_iqW, n < kIqMax ? n : kIqMax};
-    g_iqW ^= 1u;
-    lb::Burst* t = g_bursts;
-    g_bursts = g_burstsAlt;
-    g_burstsAlt = t;
-    g_decBusy = true;
-    xTaskNotifyGive(g_decTask);
-}
-
-void enterBoot() {
-    memset(g_hist, 0, sizeof(g_hist));
-    g_histN = 0;
-    g_bootN = 0;
-    g_bootRej = 0;
-    g_run = 0;
-    g_state = kBoot;
-}
-
-void startRec() {
-    g_baseUs = g_pend[0].t;
-    for (uint32_t k = 0; k < kTrigRun; k++) g_bursts[k] = {(float)(g_pend[k].t - g_baseUs), g_pend[k].f, g_pend[k].p};
-    g_recCount = kTrigRun;
-    memcpy(g_iq[g_iqW], g_iqPend, kTrigRun * sizeof(IqRec));
-    g_quiet = 0;
-    g_state = kRec;
-}
-
-void agcQueue(int gain, int why, float pp) {
-    g_agcMsgGain = gain;
-    g_agcMsgWhy = why;
-    g_agcMsgPp = pp;
-    g_agcMsgPending = true;
-}
-
-void agcReset() {
-    g_agcLast = millis();
-    g_agcUpPrev = 0.0f;
-    g_agcDir = 0;
-    g_agcHits = 0;
-    g_agcCeil = g_agcGMax;
-    g_agcSeed = true;
-}
-
-bool agcSeedJump() {
-    if (!g_agcOn || !g_agcSeed) return false;
-    g_agcSeed = false;
-    if (g_pp <= 0.0f) return false;
-    float target = sqrtf(g_agcLo * g_agcHi);
-    int d = (int)lroundf(logf(target / g_pp) / logf(kAgcStepRatio));
-    if (d > kAgcSeedMax) d = kAgcSeedMax;
-    if (d < -kAgcSeedMax) d = -kAgcSeedMax;
-    int hi = g_agcCeil < g_agcGMax ? g_agcCeil : g_agcGMax;
-    int ng = g_manualGain + d;
-    if (ng < g_agcGMin) ng = g_agcGMin;
-    if (ng > hi) ng = hi;
-    if (ng == g_manualGain) return false;
-    g_manualGain = ng;
-    applyGain();
-    Serial.printf("agc seed gain=%d pp=%.4g\n", ng, (double)g_pp);
-    enterBoot();
-    return true;
-}
-
-void agcTick() {
-    uint32_t now = millis();
-    if (now - g_agcLast < kAgcPeriodMs) return;
-    g_agcLast = now;
-    float pp = g_pp;
-    int cur = g_manualGain;
-    int ng = cur;
-    int why = 0;
-    int hi = g_agcCeil < g_agcGMax ? g_agcCeil : g_agcGMax;
-    if (g_agcUpPrev > 0.0f && pp < 0.8f * g_agcUpPrev) {
-        ng = cur - 1;
-        g_agcCeil = ng;
-        why = 3;
-        g_agcHits = 0;
-        g_agcDir = 0;
-    } else if (cur < g_agcGMin) {
-        ng = cur + 2 > g_agcGMin ? g_agcGMin : cur + 2;
-        why = 1;
-    } else if (cur > hi) {
-        ng = cur - 2 < hi ? hi : cur - 2;
-        why = 2;
-    } else {
-        int d = pp > g_agcHi ? -1 : (pp < g_agcLo ? 1 : 0);
-        if (d == 0) {
-            g_agcDir = 0;
-            g_agcHits = 0;
-        } else {
-            if (d == g_agcDir) g_agcHits++;
-            else {
-                g_agcDir = d;
-                g_agcHits = 1;
-            }
-            if (g_agcHits >= 2) {
-                int step = d > 0 ? (pp < 0.4f * g_agcLo ? 2 : 1) : (pp > 2.0f * g_agcHi ? 2 : 1);
-                ng = cur + d * step;
-                why = d > 0 ? 1 : 2;
-                g_agcHits = 0;
-                g_agcDir = 0;
-            }
-        }
-    }
-    if (ng < g_agcGMin && why != 3) ng = g_agcGMin;
-    if (ng > hi) ng = hi;
-    g_agcUpPrev = 0.0f;
-    if (ng == cur) return;
-    g_manualGain = ng;
-    applyGain();
-    if (ng > cur && why != 3) g_agcUpPrev = pp;
-    g_pp *= powf(kAgcStepRatio, (float)(ng - cur));
-    g_pn *= powf(kAgcStepRatio, (float)(ng - cur));
-    g_thr = sqrtf(g_pn * g_pp);
-    agcQueue(ng, why, pp);
-}
-
-int histIdx(float p) {
-    if (!(p > 0.0f)) return 0;
-    int i = (int)floorf(2.0f * log2f(p)) + 8;
-    if (i < 0) return 0;
-    if (i >= (int)kHistBins) return (int)kHistBins - 1;
-    return i;
-}
-
-float histVal(int i) {
-    return powf(2.0f, ((float)(i - 8) + 0.5f) * 0.5f);
-}
-
-void pulseCalibrate() {
-    uint32_t n = g_histN;
-    uint32_t tlo = n * 5 / 100;
-    uint32_t thi = n * 98 / 100;
-    uint32_t c = 0;
-    int lo = -1;
-    int hi = -1;
-    for (int i = 0; i < (int)kHistBins; i++) {
-        c += g_hist[i];
-        if (lo < 0 && c > tlo) lo = i;
-        if (hi < 0 && c > thi) {
-            hi = i;
-            break;
-        }
-    }
-    if (lo < 0) lo = 0;
-    if (hi < 0) hi = (int)kHistBins - 1;
-    memset(g_hist, 0, sizeof(g_hist));
-    g_histN = 0;
-    float plo = histVal(lo);
-    float phi = histVal(hi);
-    bool accept = phi >= kBootPMin && phi >= kPulseRatio * plo;
-    if (!accept) {
-        Serial.printf("dbg boot_cal pulse rejected p_lo=%.4g p_hi=%.4g ratio=%.2f\n", (double)plo, (double)phi, (double)(phi / plo));
-        return;
-    }
-    g_pn = plo;
-    g_pp = phi;
-    g_thr = sqrtf(plo * phi);
-    g_fc = 0;
-    Serial.printf("dbg boot_cal pulse noise=%.4g sig=%.4g thr=%.4g ratio=%.1f gainreg=0x%08lx\n", (double)plo, (double)phi, (double)g_thr,
-                  (double)(phi / plo), (unsigned long)REG_READ(kRxGain));
-    g_deadTries = 0;
-    if (agcSeedJump()) return;
-    g_bootRej = 0;
-    g_run = 0;
-    g_state = kIdle;
-}
-
-void onBurst(double tUs, float fe, float p) {
-    if (g_state == kBoot) {
-        g_hist[histIdx(p)]++;
-        g_histN++;
-        g_bootF[g_bootN] = fe;
-        g_bootP[g_bootN] = p;
-        g_bootN++;
-        if (g_bootN >= kBootBursts) {
-            float pmin = g_bootP[0], pmax = g_bootP[0];
-            for (uint32_t i = 1; i < kBootBursts; i++) {
-                if (g_bootP[i] < pmin) pmin = g_bootP[i];
-                if (g_bootP[i] > pmax) pmax = g_bootP[i];
-            }
-            float srt[kBootBursts];
-            memcpy(srt, g_bootF, sizeof(srt));
-            medianOf(srt, kBootBursts);
-            float fspan = srt[kBootBursts - 1 - kBootTrim] - srt[kBootTrim];
-            float pratio = pmin > 0.0f ? pmax / pmin : 1e9f;
-            g_bootN = 0;
-            uint32_t now = millis();
-            if (fspan < 1.0f && pratio < 1.01f && now - g_lastGainFix >= 500) {
-                g_lastGainFix = now;
-                g_deadTries++;
-                if (g_deadTries >= 2) {
-                    if (g_agcOn && g_manualGain > g_agcGMin) {
-                        g_manualGain = g_manualGain - kAgcDeadStep < g_agcGMin ? g_agcGMin : g_manualGain - kAgcDeadStep;
-                        g_agcCeil = g_manualGain;
-                    }
-                    prepareRx();
-                    Serial.printf("dbg dead_capture rx re-prepared try=%lu gain=%d reg=0x%08lx\n", (unsigned long)g_deadTries, g_manualGain, (unsigned long)REG_READ(kRxGain));
-                } else {
-                    applyGain();
-                    Serial.printf("dbg dead_capture gain reapplied reg=0x%08lx\n", (unsigned long)REG_READ(kRxGain));
-                }
-            }
-            g_bootRej++;
-        }
-        if (g_state == kBoot && g_histN >= kPulseWin) pulseCalibrate();
-        return;
-    }
-    if (g_state == kIdle) {
-        if (p > g_thr) {
-            g_pend[g_run] = {tUs, fe, p};
-            g_iqPend[g_run] = g_iqLast;
-            g_run++;
-            if (g_run >= kTrigRun) startRec();
-            return;
-        }
-        if (g_run) g_falseTrig++;
-        g_run = 0;
-        g_pn += 0.01f * (p - g_pn);
-        g_thr = sqrtf(g_pn * g_pp);
-        return;
-    }
-    if (g_recCount < kIqMax) iqAt(g_iqW, g_recCount) = g_iqLast;
-    if (g_recCount < kCap) g_bursts[g_recCount++] = {(float)(tUs - g_baseUs), fe, p};
-    bool parked = p < g_thr;
-    g_quiet = parked ? g_quiet + 1 : 0;
-    if (g_quiet >= kEndRun) finishFrame("quiet");
-    else if (g_recCount >= kCap) {
-        g_capEnds++;
-        finishFrame("cap");
-        enterBoot();
-    }
-}
-
-void printInfo() {
-    Serial.printf("dbg info sf=%u bw=%.0f pre=%u sync=%u/%u ldro=%d fs=%.0f burstN=%lu dec=%lu groups=%lu decrate=%.0f lo_mhz=%lu\n",
-                  (unsigned)kSF, (double)kBwHz, (unsigned)kPreamble, (unsigned)kSync0, (unsigned)kSync1, (int)kLdro, kFs, (unsigned long)kBurstN,
-                  (unsigned long)kDec, (unsigned long)kGroups, kDecRate, (unsigned long)kLoMhz);
-    Serial.printf("dbg info invert=%d negq=%d manual_gain=%d post_us=%lu cap_timeout_us=%lu cap=%lu boot_bursts=%lu trig_dev=%.0f park_dev=%.0f end_dev=%.0f trig_run=%lu end_run=%lu min_bursts=%lu\n",
-                  (int)kInvert, (int)kNegQ, g_manualGain, (unsigned long)kPostUs, (unsigned long)kCapTimeoutUs, (unsigned long)kCap,
-                  (unsigned long)kBootBursts, kTrigDevHz, kParkDevHz, kEndDevHz, (unsigned long)kTrigRun, (unsigned long)kEndRun,
-                  (unsigned long)kMinBursts);
-    Serial.printf("dbg info cpu_mhz=%lu xtal_mhz=%lu heap=%lu min_heap=%lu reset_reason=%d res_bytes=%lu exp_set=%d dump_all=%d sym_table=%d\n",
-                  (unsigned long)g_cpuMHz, (unsigned long)rtc_clk_xtal_freq_get(), (unsigned long)ESP.getFreeHeap(),
-                  (unsigned long)ESP.getMinFreeHeap(), (int)esp_reset_reason(), (unsigned long)sizeof(lb::Result), (int)g_expSet,
-                  (int)g_dumpAll, (int)g_symTable);
-    Serial.printf("dbg info dump_ctrl=0x%08lx dump_status=0x%08lx rx_gain_reg=0x%08lx\n", (unsigned long)REG_READ(kDumpCtrl),
-                  (unsigned long)REG_READ(kDumpStatus), (unsigned long)REG_READ(kRxGain));
-}
-
-void printStatus(bool full) {
-    Serial.printf("status period_us=%.1f proc_us=%.1f fc=%.0f pp=%.3g ok=%lu bad=%lu gain=%d agc=%d\n", g_dtN ? g_dtSum / g_dtN : 0.0,
-                  g_procN ? g_procSum / g_procN : 0.0, g_fc, g_pp, (unsigned long)g_framesOk, (unsigned long)g_framesBad, g_manualGain, (int)g_agcOn);
-    if (full) {
-        Serial.printf("dbg status2 dt_min=%.1f dt_max=%.1f proc_max=%.1f cap_cyc_mean=%.0f cap_cyc_max=%lu cap_fail=%lu park_n=%lu park_dev_mean=%.1f park_dev_rms=%.1f park_p_mean=%.3g short=%lu false_trig=%lu cap_ends=%lu hdr_ok=%lu heap=%lu state=%d drops=%lu\n",
-                      g_dtMin < 1e8 ? g_dtMin : 0.0, g_dtMax, g_procMax, g_capN ? g_capSum / g_capN : 0.0, (unsigned long)g_capMax,
-                      (unsigned long)g_capFail, (unsigned long)g_nN, g_nMean, g_nN > 1 ? sqrt(g_nM2 / (g_nN - 1)) : 0.0,
-                      g_nN ? g_pSum / g_nN : 0.0, (unsigned long)g_shortFrames, (unsigned long)g_falseTrig, (unsigned long)g_capEnds,
-                      (unsigned long)g_hdrOk, (unsigned long)ESP.getFreeHeap(), (int)g_state, (unsigned long)g_drops);
-        Serial.printf("dbg errstats n=%lu mean=%.3f rms=%.3f hist[-5..5]=", (unsigned long)g_errCnt, g_errCnt ? g_errSum / g_errCnt : 0.0,
-                      g_errCnt ? sqrt(g_errSq / g_errCnt) : 0.0);
-        for (int i = 0; i < 11; i++) Serial.printf("%s%lu", i ? "," : "", (unsigned long)g_errHist[i]);
-        Serial.println();
-        Serial.printf("dbg mode=%s pn=%.4g thr=%.4g\n", "pulse", (double)g_pn, (double)g_thr);
-    }
-    g_dtSum = 0;
-    g_dtN = 0;
-    g_procSum = 0;
-    g_procN = 0;
-    g_dtMin = 1e9;
-    g_dtMax = 0;
-    g_procMax = 0;
-    g_capSum = 0;
-    g_capMax = 0;
-    g_capN = 0;
-    g_nN = 0;
-    g_nMean = 0;
-    g_nM2 = 0;
-    g_pSum = 0;
-}
-
-void handleCmd(char* s) {
-    if (!strncmp(s, "exp ", 4)) {
-        strncpy(g_expText, s + 4, sizeof(g_expText) - 1);
-        g_expText[sizeof(g_expText) - 1] = 0;
-        g_expSet = true;
-        Serial.printf("dbg cmd exp=\"%s\"\n", g_expText);
-    } else if (!strncmp(s, "g ", 2)) {
-        g_manualGain = atoi(s + 2);
-        if (g_manualGain > 255) g_manualGain = 255;
-        if (g_manualGain < 0) g_manualGain = 0;
-        g_agcOn = false;
-        applyGain();
-        enterBoot();
-        Serial.printf("dbg cmd gain=%d reg=0x%08lx agc off recalibrating\n", g_manualGain, (unsigned long)REG_READ(kRxGain));
-    } else if (!strncmp(s, "agc", 3) && (s[3] == 0 || s[3] == ' ')) {
-        const char* a = s + (s[3] ? 4 : 3);
-        int x = 0;
-        int y = 0;
-        float lo = 0;
-        float hi = 0;
-        if (!strncmp(a, "win ", 4)) {
-            if (sscanf(a + 4, "%f %f", &lo, &hi) == 2 && lo > 0.0f && hi > 1.5f * lo) {
-                g_agcLo = lo;
-                g_agcHi = hi;
-            } else {
-                Serial.println("agc win needs lo hi with hi > 1.5*lo");
-            }
-        } else {
-            int n = *a ? sscanf(a, "%d %d", &x, &y) : 0;
-            if (n == 1) {
-                g_agcOn = x != 0;
-                if (g_agcOn) {
-                    agcReset();
-                    enterBoot();
-                }
-            } else if (n == 2 && x >= 0 && y <= 255 && x < y) {
-                g_agcGMin = x;
-                g_agcGMax = y;
-                agcReset();
-            } else if (n >= 1) {
-                Serial.println("agc needs 0|1, gmin gmax, or win lo hi");
-            }
-        }
-        Serial.printf("agc on=%d gain=%d range=%d..%d ceil=%d win=%.0f..%.0f\n", (int)g_agcOn, g_manualGain, g_agcGMin, g_agcGMax,
-                      g_agcCeil, (double)g_agcLo, (double)g_agcHi);
-    } else if (!strncmp(s, "est", 3) && (s[3] == 0 || s[3] == ' ')) {
-        if (s[3] == ' ') g_estFft = atoi(s + 4) != 0;
-        Serial.printf("est fft=%d fftN=%lu groups=%lu chirp_rate_hz_per_s=%.3g last_sign=%d\n", (int)g_estFft, (unsigned long)kFftN,
-                      (unsigned long)kGroups, (double)kChirpRate, g_fftSign);
-    } else if (!strncmp(s, "coh", 3) && (s[3] == 0 || s[3] == ' ')) {
-        int n = atoi(s + 3);
-        if (n < 8) n = 64;
-        if (n > (int)kCohMax) n = (int)kCohMax;
-        g_cohTarget = (uint32_t)n;
-        g_cohK = 0;
-        g_cohOn = true;
-        Serial.printf("coh capturing %d bursts, needs steady tone\n", n);
-    } else if (!strncmp(s, "say ", 4)) {
-        char up[96];
-        size_t k = 0;
-        for (const char* c = s + 4; *c && k < sizeof(up) - 1; c++) up[k++] = (char)toupper((unsigned char)*c);
-        up[k] = 0;
-        for (int i = 1; i <= 5; i++) Serial.printf("\a!!! ACTION NEEDED (%d/5): %s !!!\n", i, up);
-    } else if (!strncmp(s, "bm ", 3)) {
-        lb::burstModel = atoi(s + 3) != 0;
-        Serial.printf("dbg cmd bm=%d\n", (int)lb::burstModel);
-    } else if (!strncmp(s, "cap ", 4)) {
-        char* e1 = nullptr;
-        long n = strtol(s + 4, &e1, 10);
-        unsigned long rb = (e1 && *e1) ? strtoul(e1, nullptr, 16) : (unsigned long)kRateBits;
-        if (n < 64) n = 64;
-        if (n > 8192) n = 8192;
-        g_capReqRb = (uint32_t)rb;
-        g_capReqN = (uint32_t)n;
-    } else if (!strncmp(s, "dn ", 3)) {
-        g_dnLimit = atoi(s + 3) != 0;
-        Serial.printf("dbg cmd dn_limit=%d\n", (int)g_dnLimit);
-    } else if (!strncmp(s, "q ", 2)) {
-        g_terse = atoi(s + 2) != 0;
-        Serial.printf("dbg cmd terse=%d\n", (int)g_terse);
-    } else if (!strcmp(s, "expoff")) {
-        g_expSet = false;
-        Serial.println("dbg cmd expoff");
-    } else if (!strcmp(s, "d")) {
-        g_dumpNext = true;
-        Serial.println("dbg cmd dump next frame");
-    } else if (!strcmp(s, "D")) {
-        g_dumpAll = !g_dumpAll;
-        Serial.printf("dbg cmd dump_all=%d\n", (int)g_dumpAll);
-    } else if (!strcmp(s, "v")) {
-        g_symTable = !g_symTable;
-        Serial.printf("dbg cmd sym_table=%d\n", (int)g_symTable);
-    } else if (!strcmp(s, "z")) {
-        zeroStats();
-    } else if (!strcmp(s, "st")) {
-        printStatus(true);
-    } else if (!strcmp(s, "i")) {
-        printInfo();
-    } else {
-        Serial.printf("dbg cmd unknown \"%s\" (cap n [ratebits_hex], est 0|1, bm 0|1, dn 0|1, coh n, exp text, expoff, d, D, v, z, st, i, g n, agc, q x, say text)\n", s);
-    }
-}
-
-void pollSerial() {
-    if (g_cmdReady) {
-        handleCmd(g_cmdRun);
-        g_cmdReady = false;
-    }
-}
-
 }
 
 void setup() {
-    psramInit();
     Serial.begin(115200);
-    Serial.printf("psram size:%lu free:%lu largest:%lu\n", (unsigned long)ESP.getPsramSize(), (unsigned long)ESP.getFreePsram(), (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
-    g_cpuMHz = getCpuFrequencyMhz();
-    Serial.printf("dbg boot reset_reason=%d cpu_mhz=%lu heap=%lu\n", (int)esp_reset_reason(), (unsigned long)g_cpuMHz,
-                  (unsigned long)ESP.getFreeHeap());
-    fftInit();
-    dcInit();
-    g_bursts = (lb::Burst*)psAlloc(sizeof(lb::Burst) * kCap);
-    g_scratch = (float*)heap_caps_malloc(sizeof(float) * kScratchN, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    g_burstsAlt = (lb::Burst*)psAlloc(sizeof(lb::Burst) * kCap);
-    g_res = (lb::Result*)psAlloc(sizeof(lb::Result));
-    Serial.printf("dbg alloc bursts=%p scratch=%p res=%p res_bytes=%lu\n", g_bursts, g_scratch, g_res, (unsigned long)sizeof(lb::Result));
-    if (!g_bursts || !g_burstsAlt || !g_scratch || !g_res) {
-        Serial.println("alloc failed");
+    ChirpConfig cfg;
+    cfg.sf = kSF;
+    cfg.bwHz = kBwHz;
+    cfg.preambleSyms = kPreamble;
+    cfg.sync0 = kSync0;
+    cfg.sync1 = kSync1;
+    cfg.minStepUs = 2.0f;
+    Serial.printf("tx boot reset_reason=%d\n", (int)esp_reset_reason());
+    if (!chirpBegin(cfg)) {
+        Serial.printf("begin failed: %s\n", chirpError());
         return;
     }
-    if (!iqAlloc()) {
-        Serial.printf("iq alloc failed free=%lu largest=%lu\n", (unsigned long)ESP.getFreePsram(),
-                      (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
-        return;
-    }
-    Serial.printf("dbg iq_ready heap=%lu psram_free=%lu\n", (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getFreePsram());
-    if (!rxInit()) {
-        Serial.println("rx init failed");
-        return;
-    }
-    if (xTaskCreatePinnedToCore(decodeTask, "dec", kDecStack, nullptr, kDecPrio, &g_decTask, kDecCore) != pdPASS) {
-        Serial.println("decode task failed");
-        return;
-    }
-    Serial.printf("dbg heap_after_init=%lu largest=%lu\n", (unsigned long)ESP.getFreeHeap(),
-                  (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-    Serial.printf("rx ready sf=%u bw=%.0f lo_mhz=%lu ldro=%d burst=%lu samples at %.0f MS/s\n",
-                  (unsigned)kSF, (double)kBwHz, (unsigned long)kLoMhz, (int)kLdro, (unsigned long)kBurstN, kFs / 1e6f);
-    delay(100);
-    applyGain();
-    agcReset();
-    g_lastStatus = millis();
-    g_ready = true;
-}
-
-void capTest(uint32_t n, uint32_t rb) {
-    uint32_t savedRb = g_rateBitsCur;
-    uint32_t savedTo = g_capTimeoutCur;
-    g_rateBitsCur = rb;
-    g_capTimeoutCur = 60000;
-    uint32_t ns[2] = {n / 2, n};
-    double dur[2] = {0, 0};
-    for (int i = 0; i < 2; i++) {
-        uint32_t cyc = 0;
-        bool ok = captureBurst(ns[i], &cyc);
-        dur[i] = (double)(g_capDoneCyc - cyc) / (double)g_cpuMHz;
-        Serial.printf("cap n=%lu rb=0x%lx ok=%d ctrl=0x%08lx status=0x%08lx dur_us=%.1f first=0x%08lx last=0x%08lx\n", (unsigned long)ns[i],
-                      (unsigned long)rb, (int)ok, (unsigned long)g_lastRes, (unsigned long)g_lastSt, dur[i], (unsigned long)kSamples[0],
-                      (unsigned long)kSamples[ns[i] - 1]);
-    }
-    double dd = dur[1] - dur[0];
-    if (dd > 0.0) Serial.printf("cap fs_est=%.3f MS/s latency_us=%.1f\n", (double)(ns[1] - ns[0]) / dd, dur[1] - (double)ns[1] / ((double)(ns[1] - ns[0]) / dd));
-    g_rateBitsCur = savedRb;
-    g_capTimeoutCur = savedTo;
+    Serial.println("tx cmds: i, bench, cw 0|1, j [n], b, rate ms, fix text, nofix, cr 1..4, att n, v, sym n n n, st; other line = payload");
+    Serial.println("tx ready");
+    s_ready = true;
+    s_lastBeacon = millis();
 }
 
 void loop() {
-    if (!g_ready) {
+    if (!s_ready) {
         delay(1000);
         return;
     }
-    pollSerial();
-    if (g_capReqN) {
-        uint32_t n = g_capReqN;
-        g_capReqN = 0;
-        capTest(n, g_capReqRb);
-        return;
-    }
-    uint32_t cyc = 0;
-    if (!captureBurst(kBurstN, &cyc)) {
-        g_capFail++;
-        if (g_capFail <= 5 || millis() - g_lastFailMsg > 2000) {
-            g_lastFailMsg = millis();
-            Serial.printf("capture failures=%lu ctrl=0x%08lx status=0x%08lx\n", (unsigned long)g_capFail, (unsigned long)g_lastRes,
-                          (unsigned long)g_lastSt);
-        }
-        return;
-    }
-    uint32_t c0 = esp_cpu_get_cycle_count();
-    float fe;
-    float pw;
-    estimate(&fe, &pw);
-    uint32_t c1 = esp_cpu_get_cycle_count();
-    uint32_t capCyc = c0 - cyc;
-    g_capSum += capCyc;
-    g_capN++;
-    if (capCyc > g_capMax) g_capMax = capCyc;
-    double tUs = unwrapUs(cyc) + 0.5 * (double)kBurstN / (double)kFs * 1e6;
-    if (g_lastT > 0.0) {
-        double dt = tUs - g_lastT;
-        if (dt < 5000.0) {
-            g_dtSum += dt;
-            g_dtN++;
-            if (dt < g_dtMin) g_dtMin = dt;
-            if (dt > g_dtMax) g_dtMax = dt;
+    while (Serial.available()) {
+        int c = Serial.read();
+        if (c == '\n' || c == '\r') {
+            if (s_len) {
+                s_line[s_len] = 0;
+                if (!handleCmd(s_line)) sendPayload((const uint8_t*)s_line, s_len, "typed");
+                s_len = 0;
+                s_lastBeacon = millis();
+            }
+        } else if (s_len < sizeof(s_line) - 1) {
+            s_line[s_len++] = (char)c;
         }
     }
-    g_lastT = tUs;
-    double pu = (double)(c1 - c0) / (double)g_cpuMHz;
-    g_procSum += pu;
-    g_procN++;
-    if (pu > g_procMax) g_procMax = pu;
-    if (g_cohOn) {
-        g_cohT[g_cohK] = tUs;
-        g_cohPh[g_cohK] = atan2f(g_cohSi, g_cohSr);
-        g_cohFr[g_cohK] = g_cohF;
-        g_cohP[g_cohK] = pw;
-        g_cohK++;
-        if (g_cohK >= g_cohTarget) {
-            g_cohOn = false;
-            cohReport();
+    if (s_beaconOn && millis() - s_lastBeacon >= s_beaconMs) {
+        s_lastBeacon = millis();
+        if (s_fixed) {
+            sendPayload((const uint8_t*)s_fixText, strlen(s_fixText), "fixed");
+        } else {
+            char buf[32];
+            int n = snprintf(buf, sizeof(buf), "LORA %lu", (unsigned long)s_counter++);
+            sendPayload((const uint8_t*)buf, (size_t)n, "beacon");
         }
-        return;
+        if (s_frameId % 50 == 0) printTotals();
     }
-    onBurst(tUs, fe, pw);
 }
