@@ -1028,6 +1028,8 @@ uint32_t g_nN = 0;
 double g_pSum = 0;
 double g_dtMin = 1e9;
 double g_dtMax = 0;
+double g_dtLongMax = 0;
+uint32_t g_dtLongN = 0;
 double g_procMax = 0;
 double g_capSum = 0;
 uint32_t g_capMax = 0;
@@ -3981,6 +3983,8 @@ void zeroStats() {
     g_framesOk = 0;
     g_framesBad = 0;
     g_hdrOk = 0;
+    g_dtLongMax = 0;
+    g_dtLongN = 0;
     g_drops = 0;
     g_cmpBoth = g_cmpOld = g_cmpDc = g_cmpNone = 0;
     Serial.println("dbg cmd stats zeroed");
@@ -4363,6 +4367,7 @@ void printStatus(bool full) {
                       (unsigned long)g_capFail, (unsigned long)g_nN, g_nMean, g_nN > 1 ? sqrt(g_nM2 / (g_nN - 1)) : 0.0,
                       g_nN ? g_pSum / g_nN : 0.0, (unsigned long)g_shortFrames, (unsigned long)g_falseTrig, (unsigned long)g_capEnds,
                       (unsigned long)g_hdrOk, (unsigned long)ESP.getFreeHeap(), (int)g_state, (unsigned long)g_drops);
+        Serial.printf("dbg long_gap n=%lu max_us=%.1f\n", (unsigned long)g_dtLongN, g_dtLongMax);
         Serial.printf("dbg errstats n=%lu mean=%.3f rms=%.3f hist[-5..5]=", (unsigned long)g_errCnt, g_errCnt ? g_errSum / g_errCnt : 0.0,
                       g_errCnt ? sqrt(g_errSq / g_errCnt) : 0.0);
         for (int i = 0; i < 11; i++) Serial.printf("%s%lu", i ? "," : "", (unsigned long)g_errHist[i]);
@@ -4375,6 +4380,8 @@ void printStatus(bool full) {
     g_procN = 0;
     g_dtMin = 1e9;
     g_dtMax = 0;
+    g_dtLongMax = 0;
+    g_dtLongN = 0;
     g_procMax = 0;
     g_capSum = 0;
     g_capMax = 0;
@@ -4822,8 +4829,9 @@ void handleCmd(char* s) {
         Serial.printf("est fft=%d fftN=%lu groups=%lu chirp_rate_hz_per_s=%.3g last_sign=%d\n", (int)g_estFft, (unsigned long)kFftN,
                       (unsigned long)kGroups, (double)kChirpRate, g_fftSign);
     } else if (!strncmp(s, "coh", 3) && (s[3] == 0 || s[3] == ' ')) {
-        long n;
-        if (!cmdLong(cmdSkipSpace(s + 3), &n)) {
+        const char* arg = cmdSkipSpace(s + 3);
+        long n = 64;
+        if (*arg && !cmdLong(arg, &n)) {
             Serial.println("coh needs an integer");
             return;
         }
@@ -4952,7 +4960,7 @@ void handleCmd(char* s) {
     } else if (!strcmp(s, "i")) {
         printInfo();
     } else {
-        Serial.printf("dbg cmd unknown \"%s\" (cap n [ratebits_hex], est 0|1, auto 0|1, wrap 0|1, dn 0|1, coh n, exp text, expoff, d, D, v, z, st, i, g n, agc, trk x, snap x, gate x, fast x, q x, say text)\n", s);
+        Serial.printf("dbg cmd unknown \"%s\" (x, X, par 0|1, asm 0..3, ffttest [n], fftst, cap n [ratebits_hex], est 0|1, auto 0|1, wrap 0|1, dn 0|1, coh [n], exp text, expoff, d, D, v, z, st, i, g n, agc, trk x, snap x, gate x, fast x, q x, say text)\n", s);
     }
 }
 
@@ -5077,6 +5085,9 @@ void loop() {
             g_dtN++;
             if (dt < g_dtMin) g_dtMin = dt;
             if (dt > g_dtMax) g_dtMax = dt;
+        } else {
+            g_dtLongN++;
+            if (dt > g_dtLongMax) g_dtLongMax = dt;
         }
     }
     g_lastT = tUs;
