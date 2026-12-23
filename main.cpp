@@ -1,3 +1,4 @@
+#include <xtensa/hal.h>
 #include <atomic>
 #include <Arduino.h>
 #include <math.h>
@@ -16,6 +17,8 @@
 #include "esp_private/phy.h"
 #include "esp_rom_sys.h"
 #include "esp_system.h"
+#include "esp_timer.h"
+#include "soc/timer_group_reg.h"
 #include "esp_wifi.h"
 #include "heap_memory_layout.h"
 #include "nvs_flash.h"
@@ -874,7 +877,7 @@ constexpr unsigned kLoMask = 0x10;
 
 constexpr uint32_t kCap = 6144;
 constexpr uint32_t kScratchN = 1200;
-constexpr uint32_t kStageMax = 512;
+constexpr uint32_t kStageMax = 720;
 constexpr uint32_t kBootBursts = 24;
 constexpr float kBootPMin = 5.0f;
 constexpr uint32_t kBootTrim = 2;
@@ -924,6 +927,12 @@ struct Job {
     const char* why;
     uint32_t iqBank;
     uint32_t iqN;
+    uint32_t stride;
+    float trigRel;
+    float recMs;
+    float lagMs;
+    double baseUs;
+    int64_t finishUs;
 };
 
 struct LoPlan {
@@ -1380,17 +1389,22 @@ lb::Burst* g_stageB = nullptr;
 IqRec* g_stageIQ = nullptr;
 uint32_t g_stageN = 0;
 inline const IqRec* jobIq(const Job& jb) { return g_stageN ? g_stageIQ : g_iq[jb.iqBank]; }
+uint32_t g_stageCap = 0;
 bool stageAlloc() {
-    g_stageB = (lb::Burst*)heap_caps_malloc(kStageMax * sizeof(lb::Burst), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    g_stageIQ = (IqRec*)heap_caps_malloc(kStageMax * sizeof(IqRec), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!g_stageB || !g_stageIQ) {
+    static const uint32_t caps[] = {kStageMax, 640, 512};
+    for (uint32_t c : caps) {
+        g_stageB = (lb::Burst*)heap_caps_malloc(c * sizeof(lb::Burst), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        g_stageIQ = (IqRec*)heap_caps_malloc(c * sizeof(IqRec), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (g_stageB && g_stageIQ) {
+            g_stageCap = c;
+            return true;
+        }
         heap_caps_free(g_stageB);
         heap_caps_free(g_stageIQ);
         g_stageB = nullptr;
         g_stageIQ = nullptr;
-        return false;
     }
-    return true;
+    return false;
 }
 void* psAlloc(size_t bytes) { return heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); }
 bool iqAlloc() {
@@ -3335,6 +3349,14 @@ bool dcDecode(const Job& jb, lb::Result* r) {
 constexpr uint32_t kDetWin = 24;
 constexpr int kDetBins = 32;
 bool g_det = true;
+#ifdef CONT_MODE
+volatile bool g_capWant = false;
+volatile bool g_capRunning = false;
+volatile bool g_capStopReq = false;
+uint32_t g_keep = 4;
+int64_t g_capT0Us = 0;
+#endif
+float g_stageCopyMs = 0;
 float g_detK = 2.0f;
 float g_detMs = 42.0f;
 float g_fcPrior = 105000.0f;
@@ -3461,7 +3483,7 @@ float detFreq(const float* S, float* quality) {
 }
 
 constexpr int kCoarseLo = -13;
-constexpr int kCoarseHi = 11;
+constexpr int kCoarseHi = 17;
 constexpr int kPreWin = (int)kPreamble + 4;
 constexpr int kWinN = kCoarseHi - kCoarseLo + kPreWin;
 constexpr int kFineT = 3;
@@ -3642,22 +3664,23 @@ void fineSearch(const Job& jb, float ts0, float fc0, float* bestTs, float* bestF
 
 bool corrSync(const Job& jb, lb::Result* r) {
     memset(r, 0, sizeof(*r));
-    if (jb.iqN < 2 * kDetWin) return false;
+    const uint32_t sm = jb.stride ? jb.stride : 1;
+    if (jb.iqN < 2 * kDetWin * sm) return false;
     uint32_t pt = pfNow();
     float F[kDetBins];
     float S[kDetBins] = {};
     const IqRec* iq = jobIq(jb);
-    for (uint32_t i = 0; i < kDetWin; i++) {
+    for (uint32_t i = 0; i < kDetWin * sm; i++) {
         detSpectrum(iq[i], gridPhase((double)jb.b[i].t), false, F);
         for (int k = 0; k < kDetBins; k++) S[k] += F[k];
     }
     float fu = detFreq(S, nullptr);
-    constexpr uint32_t kRun = 5;
-    float ring[kRun][kDetBins] = {};
+    const uint32_t kRun = 5 * sm;
+    float ring[20][kDetBins] = {};
     float fd = 0;
     float top = 0;
-    uint32_t end = jb.iqN < 90 ? jb.iqN : 90;
-    for (uint32_t i = 8; i < end; i++) {
+    uint32_t end = jb.iqN < 90 * sm ? jb.iqN : 90 * sm;
+    for (uint32_t i = 8 * sm; i < end; i++) {
         detSpectrum(iq[i], gridPhase((double)jb.b[i].t), true, ring[i % kRun]);
         for (int k = 0; k < kDetBins; k++) {
             S[k] = 0;
@@ -3665,7 +3688,7 @@ bool corrSync(const Job& jb, lb::Result* r) {
         }
         float quality = 0;
         float f = detFreq(S, &quality);
-        if (i >= 8 + kRun && quality > top) {
+        if (i >= 8 * sm + kRun && quality > top) {
             top = quality;
             fd = f;
         }
@@ -3725,9 +3748,12 @@ bool runDecoders(const Job& jb, float* syncMs, float* dcMs) {
     *syncMs = 0;
     *dcMs = 0;
     g_stageN = 0;
-    if (g_stageB && (uint32_t)n == jb.iqN && jb.iqN >= 16 && jb.iqN <= kStageMax && (!g_det || jb.iqN >= 2 * kDetWin)) {
+    g_stageCopyMs = 0;
+    if (g_stageB && (uint32_t)n == jb.iqN && jb.iqN >= 16 && jb.iqN <= g_stageCap && (!g_det || jb.iqN >= 2 * kDetWin)) {
+        uint32_t c0 = micros();
         memcpy(g_stageB, jb.b, jb.iqN * sizeof(lb::Burst));
         memcpy(g_stageIQ, g_iq[jb.iqBank], jb.iqN * sizeof(IqRec));
+        g_stageCopyMs = (float)(micros() - c0) / 1000.0f;
         g_stageN = jb.iqN;
     }
     Job sj = jb;
@@ -3771,6 +3797,11 @@ bool runDecoders(const Job& jb, float* syncMs, float* dcMs) {
     return ok;
 }
 
+#ifdef CONT_MODE
+void capPrint();
+#endif
+void pollSerial();
+
 void decodeJob(const Job& jb) {
     uint32_t n = jb.n;
     float thr = jb.thr;
@@ -3781,6 +3812,7 @@ void decodeJob(const Job& jb) {
         printBurstStats(jb.b, n, thr);
     }
     uint32_t t0 = micros();
+    int64_t decStartUs = esp_timer_get_time();
     float syncMs = 0;
     float dcMs = 0;
     memset(g_pf, 0, sizeof(g_pf));
@@ -3930,6 +3962,22 @@ void decodeJob(const Job& jb) {
                       (unsigned long)n, g_res->symbolCount, lb::eraCount(g_res), dt / 1000.0f);
         Serial.printf(" sync_ms=%.1f dc_ms=%.1f\n", syncMs, dcMs);
     }
+#ifdef CONT_MODE
+    if (jb.stride) {
+        float k = 1.0f / ((float)g_cpuMHz * 1000.0f);
+        float syncRest = syncMs - (g_pf[kPfDet] + g_pf[kPfCoarse] + g_pf[kPfFine]) * k;
+        Serial.printf("lat trig_after_start_ms=%.2f rec_ms=%.2f cap_lag_ms=%.2f queue_ms=%.2f stage_ms=%.2f sync_ms=%.2f sync_other_ms=%.2f dc_ms=%.2f decode_ms=%.2f",
+                      (jb.trigRel - g_res->tsUs) / 1000.0f, jb.recMs, jb.lagMs, (float)(decStartUs - jb.finishUs) / 1000.0f, g_stageCopyMs,
+                      syncMs, syncRest, dcMs, dt / 1000.0f);
+        if (ok) {
+            double T = (double)(1u << kSF) / (double)kBwHz * 1e6;
+            double endUs = jb.baseUs + g_res->tsUs + ((double)kPreamble + 4.25 + g_res->symbolCount) * T;
+            Serial.printf(" end_to_print_ms=%.2f", ((double)(esp_timer_get_time() - g_capT0Us) - endUs) / 1000.0);
+        }
+        Serial.println();
+        capPrint();
+    }
+#endif
     if (g_dumpNext || g_dumpAll) {
         g_dumpNext = false;
         dumpBursts(jb.b, n);
@@ -3975,6 +4023,10 @@ void cohReport() {
                   (unsigned long)m, dtm, dtmin, dtmax, R, sd, ang * 180.0 / M_PI, ang / (2.0 * M_PI * dtm * 1e-6), fm, fsd, ps / m);
 }
 
+#ifdef CONT_MODE
+void capZero();
+#endif
+
 void zeroStats() {
     memset(g_errHist, 0, sizeof(g_errHist));
     g_errSum = 0;
@@ -3987,6 +4039,9 @@ void zeroStats() {
     g_dtLongN = 0;
     g_drops = 0;
     g_cmpBoth = g_cmpOld = g_cmpDc = g_cmpNone = 0;
+#ifdef CONT_MODE
+    capZero();
+#endif
     Serial.println("dbg cmd stats zeroed");
 }
 
@@ -4026,6 +4081,15 @@ void decodeTask(void*) {
         if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5)) == 0) {
             agcFlush();
             readSerial();
+#ifdef CONT_MODE
+            if (g_capRunning) {
+                pollSerial();
+                if (g_capStopReq) {
+                    g_capStopReq = false;
+                    g_capWant = false;
+                }
+            }
+#endif
             if (g_state != kRec && millis() - g_lastStatus >= kStatusMs) {
                 g_lastStatus = millis();
                 printStatus(false);
@@ -4035,6 +4099,9 @@ void decodeTask(void*) {
         decodeJob(g_job);
         g_decBusy = false;
         readSerial();
+#ifdef CONT_MODE
+        if (g_capRunning) pollSerial();
+#endif
         vTaskDelay(1);
     }
 }
@@ -4089,6 +4156,17 @@ void finishFrame(const char* why) {
         return;
     }
     g_job = {g_bursts, n, g_recCount, g_quiet, g_thr, g_pp, g_fc, psig, pnoise, ppk, g_manualGain, g_frameId, why, g_iqW, n < kIqMax ? n : kIqMax};
+#ifdef CONT_MODE
+    if (g_capRunning) {
+        double lastUs = g_baseUs + g_bursts[n - 1].t;
+        g_job.stride = 4 / g_keep;
+        g_job.trigRel = (float)(g_trigUs - g_baseUs);
+        g_job.recMs = (float)((lastUs - g_trigUs) / 1000.0);
+        g_job.finishUs = esp_timer_get_time();
+        g_job.lagMs = (float)(((double)(g_job.finishUs - g_capT0Us) - lastUs) / 1000.0);
+        g_job.baseUs = g_baseUs;
+    }
+#endif
     g_iqW ^= 1u;
     lb::Burst* t = g_bursts;
     g_bursts = g_burstsAlt;
@@ -4342,6 +4420,379 @@ void onBurst(double tUs, float fe, float p) {
     }
 }
 
+#ifdef CONT_MODE
+constexpr uint32_t kBankW = 8192;
+constexpr uint32_t kBankMaskW = kBankW - 1;
+constexpr uint32_t kZone = 64;
+constexpr uint32_t kSession = kBankW - 2 * kZone;
+constexpr uint32_t kMarkWord = 0xa5c33c5au;
+constexpr uint32_t kBlkQ = 64;
+constexpr uint32_t kHistMax = 96;
+
+struct BlkRec {
+    uint64_t idx;
+    int16_t y[2 * kGroups];
+};
+
+struct HistRec {
+    double t;
+    float f;
+    float p;
+    IqRec q;
+};
+
+struct CapStat {
+    uint32_t sessions;
+    uint32_t bad;
+    uint32_t lateMax;
+    uint32_t workMax;
+    uint32_t drops;
+    uint32_t qMax;
+    uint32_t blocks;
+    uint64_t workSum;
+};
+
+struct CapRun {
+    uint32_t sel[2];
+    uint32_t owner;
+    uint32_t cpp;
+    uint32_t keep;
+    uint32_t curBlk;
+    uint32_t cnt;
+    int16_t y[2 * kGroups];
+    uint32_t tmp[16];
+};
+
+BlkRec* g_q = nullptr;
+HistRec* g_hist_b = nullptr;
+volatile uint32_t g_qHead = 0;
+volatile uint32_t g_qTail = 0;
+volatile CapStat g_cs = {};
+DRAM_ATTR CapRun g_cr;
+uint32_t g_hPos = 0;
+uint32_t g_hFill = 0;
+int g_parSaved = 1;
+
+inline __attribute__((always_inline)) void capMemw() {
+#ifdef __XTENSA__
+    __asm__ __volatile__("memw" ::: "memory");
+#endif
+}
+
+__attribute__((optimize("O3"))) static void IRAM_ATTR decGroup(const uint32_t* s, int16_t* yr, int16_t* yi) {
+    int32_t xr[8];
+    int32_t xi[8];
+    for (uint32_t q = 0; q < 8; q++) {
+        uint32_t w0 = s[q];
+        uint32_t w1 = s[q + 8];
+        xr[q] = ((int32_t)(w0 << 22) >> 22) + ((int32_t)(w1 << 22) >> 22);
+        int32_t qq = ((int32_t)(w0 << 12) >> 22) + ((int32_t)(w1 << 12) >> 22);
+        xi[q] = kNegQ ? -qq : qq;
+    }
+    int32_t a = xr[0] - xr[4] + xi[2] - xi[6];
+    int32_t b = xr[1] - xr[3] - xr[5] + xr[7] + xi[1] + xi[3] - xi[5] - xi[7];
+    int32_t c = xr[6] - xr[2] + xi[0] - xi[4];
+    int32_t d = -xr[1] - xr[3] + xr[5] + xr[7] + xi[1] - xi[3] - xi[5] + xi[7];
+    *yr = (int16_t)(a + ((b * 23170 + 16384) >> 15));
+    *yi = (int16_t)(c + ((d * 23170 + 16384) >> 15));
+}
+
+static void IRAM_ATTR blkPush() {
+    uint32_t h = g_qHead;
+    uint32_t used = h - g_qTail;
+    if (used >= kBlkQ) {
+        g_cs.drops = g_cs.drops + 1;
+        return;
+    }
+    BlkRec& r = g_q[h % kBlkQ];
+    r.idx = (uint64_t)g_cr.curBlk * kBurstN;
+    for (uint32_t k = 0; k < 2 * kGroups; k++) r.y[k] = g_cr.y[k];
+    capMemw();
+    g_qHead = h + 1;
+    g_cs.blocks = g_cs.blocks + 1;
+    if (used + 1 > g_cs.qMax) g_cs.qMax = used + 1;
+}
+
+__attribute__((optimize("O3"))) static void IRAM_ATTR capConsume(uint32_t bank, uint64_t p, uint64_t p1) {
+    const volatile uint32_t* base = (const volatile uint32_t*)kSamplesAddr + bank * kBankW;
+    while (p < p1) {
+        uint32_t blk = (uint32_t)(p >> 9);
+        uint32_t at = (uint32_t)p & (kBurstN - 1);
+        uint64_t nextBlk = (uint64_t)(blk + 1) << 9;
+        if (at == 0) {
+            g_cr.curBlk = blk;
+            g_cr.cnt = 0;
+        }
+        if ((blk & (g_cr.keep - 1)) || blk != g_cr.curBlk || at != g_cr.cnt) {
+            p = nextBlk < p1 ? nextBlk : p1;
+            continue;
+        }
+        uint32_t off = at & (kDec - 1);
+        uint32_t g = at / kDec;
+        if (off == 0 && p1 - p >= kDec) {
+            decGroup((const uint32_t*)base + ((uint32_t)p & kBankMaskW), &g_cr.y[g], &g_cr.y[kGroups + g]);
+            p += kDec;
+            g_cr.cnt += kDec;
+        } else {
+            uint32_t n = kDec - off;
+            if ((uint64_t)n > p1 - p) n = (uint32_t)(p1 - p);
+            for (uint32_t i = 0; i < n; i++) g_cr.tmp[off + i] = base[((uint32_t)p + i) & kBankMaskW];
+            p += n;
+            g_cr.cnt += n;
+            if (off + n == kDec) decGroup(g_cr.tmp, &g_cr.y[g], &g_cr.y[kGroups + g]);
+        }
+        if (g_cr.cnt == kBurstN) {
+            blkPush();
+            g_cr.cnt = 0;
+            g_cr.curBlk = ~0u;
+        }
+    }
+}
+
+static void IRAM_ATTR capMark(uint32_t bank, uint32_t start) {
+    volatile uint32_t* w = (volatile uint32_t*)kSamplesAddr + bank * kBankW;
+    for (uint32_t k = 0; k < 3 * kZone; k++) w[(start + k) & kBankMaskW] = kMarkWord;
+}
+
+static void IRAM_ATTR capFinish(uint32_t bank, uint64_t a0, uint64_t a1) {
+    const volatile uint32_t* w = (const volatile uint32_t*)kSamplesAddr + bank * kBankW;
+    uint32_t zs = (uint32_t)a1 & kBankMaskW;
+    uint32_t first = ~0u;
+    uint32_t last = ~0u;
+    for (uint32_t k = 0; k < 3 * kZone; k++) {
+        if (w[(zs + k) & kBankMaskW] == kMarkWord) {
+            if (first == ~0u) first = k;
+            last = k;
+        }
+    }
+    bool ok = first < 2 * kZone && last + 1 >= 2 * kZone && last + 1 < 3 * kZone;
+    for (uint32_t k = first; ok && k <= last; k++) ok = w[(zs + k) & kBankMaskW] == kMarkWord;
+    if (ok)
+        capConsume(bank, a0 + (last + 1 - 2 * kZone), a1 + first);
+    else
+        g_cs.bad = g_cs.bad + 1;
+    capMark(bank, ((uint32_t)a1 + 2 * kSession) & kBankMaskW);
+}
+
+static inline __attribute__((always_inline)) void capSelect(uint32_t v) {
+    DPORT_REG_WRITE(DPORT_IRAM_DRAM_AHB_SEL_REG, v);
+    capMemw();
+    DPORT_REG_WRITE(DPORT_IRAM_DRAM_AHB_SEL_REG, v);
+    capMemw();
+}
+
+static void IRAM_ATTR capStream() {
+    volatile uint32_t* win = (volatile uint32_t*)kSamplesAddr;
+    REG_WRITE(kDumpCtrl, 0);
+    for (uint32_t i = 0; i < 2 * kBankW; i++) win[i] = kMarkWord;
+    capSelect(g_cr.sel[0]);
+    const uint32_t ctrl = BIT(16) | kBankW | BIT(17);
+    REG_WRITE(kDumpCtrl, ctrl | BIT(18));
+    REG_WRITE(kDumpCtrl, ctrl);
+    REG_WRITE(kDumpCtrl, ctrl | BIT(31));
+    g_capT0Us = esp_timer_get_time();
+    uint32_t lastPtr = 0;
+    uint32_t lastCc = esp_cpu_get_cycle_count();
+    uint64_t pos = 0;
+    uint64_t a0 = 0;
+    uint64_t a1 = kSession;
+    uint32_t rf = 0;
+    while (g_capWant) {
+        for (;;) {
+            uint32_t p = REG_READ(kDumpStatus) & kBankMaskW;
+            uint32_t cc = esp_cpu_get_cycle_count();
+            uint32_t d = (p - lastPtr) & kBankMaskW;
+            uint32_t est = (cc - lastCc) / g_cr.cpp;
+            if (est > kBankW / 2) d += ((est - d + kBankW / 2) / kBankW) * kBankW;
+            pos += d;
+            lastPtr = p;
+            lastCc = cc;
+            if (pos >= a1 || !g_capWant) break;
+            uint32_t t = esp_cpu_get_cycle_count();
+            while (esp_cpu_get_cycle_count() - t < 64) {
+            }
+        }
+        if (!g_capWant) break;
+        capSelect(g_cr.sel[rf ^ 1]);
+        uint32_t late = (uint32_t)(pos - a1);
+        if (late > g_cs.lateMax) g_cs.lateMax = late;
+        uint32_t t0 = esp_cpu_get_cycle_count();
+        capFinish(rf, a0, a1);
+        uint32_t work = esp_cpu_get_cycle_count() - t0;
+        if (work > g_cs.workMax) g_cs.workMax = work;
+        g_cs.workSum = g_cs.workSum + work;
+        g_cs.sessions = g_cs.sessions + 1;
+        rf ^= 1;
+        a0 = a1;
+        a1 += kSession;
+    }
+    REG_WRITE(kDumpCtrl, 0);
+    uint32_t t = esp_cpu_get_cycle_count();
+    while (esp_cpu_get_cycle_count() - t < 2400) {
+    }
+    capSelect(g_cr.owner);
+}
+
+static void IRAM_ATTR intWdtSet(bool on) {
+    WRITE_PERI_REG(TIMG_WDTWPROTECT_REG(1), 0x50D83AA1u);
+    if (on) {
+        WRITE_PERI_REG(TIMG_WDTFEED_REG(1), 1);
+        SET_PERI_REG_MASK(TIMG_WDTCONFIG0_REG(1), TIMG_WDT_EN);
+    } else {
+        CLEAR_PERI_REG_MASK(TIMG_WDTCONFIG0_REG(1), TIMG_WDT_EN);
+    }
+    WRITE_PERI_REG(TIMG_WDTWPROTECT_REG(1), 0);
+}
+
+void IRAM_ATTR capRun() {
+    uint32_t owner = DPORT_REG_READ(DPORT_IRAM_DRAM_AHB_SEL_REG);
+    uint32_t bytes = REG_READ(kDumpBytes);
+    uint32_t base = owner & ~DPORT_MAC_DUMP_MODE_M;
+    g_cr.sel[0] = base | (2u << DPORT_MAC_DUMP_MODE_S);
+    g_cr.sel[1] = base | (1u << DPORT_MAC_DUMP_MODE_S);
+    g_cr.owner = owner;
+    g_cr.cpp = g_cpuMHz / 16;
+    g_cr.keep = g_keep;
+    g_cr.curBlk = ~0u;
+    g_cr.cnt = 0;
+    REG_WRITE(kDumpBytes, 0x03020100u);
+    g_capRunning = true;
+    uint32_t level = portSET_INTERRUPT_MASK_FROM_ISR();
+    intWdtSet(false);
+    capStream();
+    xthal_set_ccompare(0, esp_cpu_get_cycle_count() + g_cpuMHz * (1000000u / configTICK_RATE_HZ));
+    intWdtSet(true);
+    portCLEAR_INTERRUPT_MASK_FROM_ISR(level);
+    REG_WRITE(kDumpBytes, bytes);
+    while (g_qTail != g_qHead) vTaskDelay(1);
+    vTaskDelay(2);
+    g_capRunning = false;
+    g_state = kIdle;
+    g_run = 0;
+    detReset();
+    g_par = g_parSaved;
+}
+
+void capPrint() {
+    uint32_t n = g_cs.sessions;
+    uint32_t budget = kSession * (g_cpuMHz / 16);
+    Serial.printf("cont run=%d keep=%lu sessions=%lu bad=%lu late_max_pairs=%lu work_avg=%lu work_max=%lu budget=%lu blocks=%lu drops=%lu q_max=%lu/%lu\n",
+                  (int)g_capRunning, (unsigned long)g_keep, (unsigned long)n, (unsigned long)g_cs.bad, (unsigned long)g_cs.lateMax,
+                  (unsigned long)(n ? (uint32_t)(g_cs.workSum / n) : 0), (unsigned long)g_cs.workMax, (unsigned long)budget,
+                  (unsigned long)g_cs.blocks, (unsigned long)g_cs.drops, (unsigned long)g_cs.qMax, (unsigned long)kBlkQ);
+}
+
+void capZero() {
+    g_cs.sessions = 0;
+    g_cs.bad = 0;
+    g_cs.lateMax = 0;
+    g_cs.workMax = 0;
+    g_cs.workSum = 0;
+    g_cs.drops = 0;
+    g_cs.qMax = 0;
+    g_cs.blocks = 0;
+}
+
+void contBlock(const BlkRec& r) {
+    float yr[kGroups];
+    float yi[kGroups];
+    for (uint32_t m = 0; m < kGroups; m++) {
+        yr[m] = (float)r.y[m];
+        yi[m] = (float)r.y[kGroups + m];
+    }
+    float zr = 0;
+    float zi = 0;
+    float pe = 0;
+    for (uint32_t m = 0; m < kGroups; m++) {
+        pe += yr[m] * yr[m] + yi[m] * yi[m];
+        if (m) {
+            zr += yr[m] * yr[m - 1] + yi[m] * yi[m - 1];
+            zi += yi[m] * yr[m - 1] - yr[m] * yi[m - 1];
+        }
+    }
+    float fe = atan2f(zi, zr) * kDecRate / (2.0f * (float)M_PI);
+    if (kInvert) fe = -fe;
+    float p = pe / (float)kGroups / (float)(kDec * kDec);
+    iqPack(yr, yi);
+    double tUs = (double)(r.idx + kBurstN / 2) / 16.0;
+    uint32_t histN = kHistMax / g_keep;
+    g_hist_b[g_hPos] = {tUs, fe, p, g_iqLast};
+    g_hPos = (g_hPos + 1) % histN;
+    if (g_hFill < histN) g_hFill++;
+    if (g_state == kRec) {
+        if (g_recCount < kIqMax) {
+            iqAt(g_iqW, g_recCount) = g_iqLast;
+            g_bursts[g_recCount++] = {(float)(tUs - g_baseUs), fe, p};
+        }
+        if (tUs - g_trigUs >= (double)g_detMs * 1000.0 || g_recCount >= kIqMax) finishFrame("time");
+        return;
+    }
+    if ((r.idx / kBurstN) & 3u) return;
+    if (g_pn <= 0.0f) g_pn = p;
+    if (g_pp <= 0.0f) g_pp = p;
+    g_pn += 0.01f * (p - g_pn);
+    if (!detPush(tUs, fe, p, g_iqLast)) return;
+    uint32_t first = (g_hPos + histN - g_hFill) % histN;
+    g_baseUs = g_hist_b[first].t;
+    for (uint32_t k = 0; k < g_hFill; k++) {
+        const HistRec& h = g_hist_b[(first + k) % histN];
+        g_bursts[k] = {(float)(h.t - g_baseUs), h.f, h.p};
+        iqAt(g_iqW, k) = h.q;
+    }
+    g_recCount = g_hFill;
+    g_quiet = 0;
+    g_trigUs = tUs;
+    g_detTrig++;
+    g_state = kRec;
+    detReset();
+}
+
+void blockTask(void*) {
+    uint32_t seen = 0;
+    uint32_t seenMs = 0;
+    for (;;) {
+        while (g_qTail != g_qHead) {
+            capMemw();
+            contBlock(g_q[g_qTail % kBlkQ]);
+            capMemw();
+            g_qTail = g_qTail + 1;
+        }
+        if (g_capRunning) {
+            if (g_cs.sessions != seen || !seenMs) {
+                seen = g_cs.sessions;
+                seenMs = millis();
+            } else if (millis() - seenMs > 1000) {
+                seenMs = millis();
+                Serial.printf("cont stalled ctrl=0x%08lx status=0x%08lx\n", (unsigned long)REG_READ(kDumpCtrl), (unsigned long)REG_READ(kDumpStatus));
+            }
+        } else {
+            seenMs = 0;
+        }
+        vTaskDelay(1);
+    }
+}
+
+void contAlloc() {
+    g_q = (BlkRec*)heap_caps_malloc(kBlkQ * sizeof(BlkRec), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    g_hist_b = (HistRec*)heap_caps_malloc(kHistMax * sizeof(HistRec), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    Serial.printf("dbg cont_alloc q=%p hist=%p\n", g_q, g_hist_b);
+}
+
+bool contStart() {
+    if (!g_det || !g_q || !g_hist_b) return false;
+    g_qTail = g_qHead;
+    g_hPos = 0;
+    g_hFill = 0;
+    g_state = kIdle;
+    detReset();
+    capZero();
+    g_parSaved = g_par;
+    g_par = 0;
+    g_capWant = true;
+    return true;
+}
+#endif
+
 void printInfo() {
     Serial.printf("dbg info sf=%u bw=%.0f pre=%u sync=%u/%u ldro=%d fs=%.0f burstN=%lu dec=%lu groups=%lu decrate=%.0f lo_mhz=%lu\n",
                   (unsigned)kSF, (double)kBwHz, (unsigned)kPreamble, (unsigned)kSync0, (unsigned)kSync1, (int)kLdro, kFs, (unsigned long)kBurstN,
@@ -4361,6 +4812,9 @@ void printInfo() {
 void printStatus(bool full) {
     Serial.printf("status period_us=%.1f proc_us=%.1f fc=%.0f pp=%.3g ok=%lu bad=%lu gain=%d agc=%d\n", g_dtN ? g_dtSum / g_dtN : 0.0,
                   g_procN ? g_procSum / g_procN : 0.0, g_fc, g_pp, (unsigned long)g_framesOk, (unsigned long)g_framesBad, g_manualGain, (int)g_agcOn);
+#ifdef CONT_MODE
+    if (g_capRunning) capPrint();
+#endif
     if (full) {
         Serial.printf("dbg status2 dt_min=%.1f dt_max=%.1f proc_max=%.1f cap_cyc_mean=%.0f cap_cyc_max=%lu cap_fail=%lu park_n=%lu park_dev_mean=%.1f park_dev_rms=%.1f park_p_mean=%.3g short=%lu false_trig=%lu cap_ends=%lu hdr_ok=%lu heap=%lu state=%d drops=%lu\n",
                       g_dtMin < 1e8 ? g_dtMin : 0.0, g_dtMax, g_procMax, g_capN ? g_capSum / g_capN : 0.0, (unsigned long)g_capMax,
@@ -4644,6 +5098,41 @@ static bool cmdBit(const char* s, T* out) {
 }
 
 void handleCmd(char* s) {
+#ifdef CONT_MODE
+    if (!strncmp(s, "cont ", 5)) {
+        bool on = false;
+        if (!cmdBit(cmdSkipSpace(s + 5), &on)) {
+            Serial.println("cont needs 0|1");
+            return;
+        }
+        if (on && !g_capRunning) {
+            if (!contStart()) {
+                Serial.printf("cont failed det=%d q=%p hist=%p\n", (int)g_det, g_q, g_hist_b);
+                return;
+            }
+        } else if (!on && g_capRunning) {
+            g_capStopReq = true;
+        }
+        Serial.printf("dbg cmd cont=%d keep=%lu\n", (int)on, (unsigned long)g_keep);
+        return;
+    }
+    if (!strncmp(s, "keep ", 5)) {
+        long k = 0;
+        if (g_capRunning || !cmdLong(cmdSkipSpace(s + 5), &k) || (k != 1 && k != 2 && k != 4)) {
+            Serial.println("keep needs 1|2|4 while cont is 0");
+            return;
+        }
+        g_keep = (uint32_t)k;
+        Serial.printf("dbg cmd keep=%lu\n", (unsigned long)g_keep);
+        return;
+    }
+    if (g_capRunning && (!strncmp(s, "ffttest", 7) || !strncmp(s, "coh", 3) || !strncmp(s, "cap ", 4) || !strncmp(s, "par ", 4) ||
+                         !strncmp(s, "det ", 4))) {
+        Serial.println("send cont 0 first");
+        return;
+    }
+#endif
+    }
     if (!strncmp(s, "ffttest", 7) && (s[7] == 0 || s[7] == ' ')) {
         if (g_fftBusy) {
             Serial.println("ffttest busy");
@@ -4973,16 +5462,26 @@ void pollSerial() {
 
 }
 
+void serialInitTask(void* done) {
+    Serial.begin(115200);
+    xTaskNotifyGive((TaskHandle_t)done);
+    vTaskDelete(nullptr);
+}
+
 void setup() {
     psramInit();
-    Serial.begin(115200);
+    xTaskCreatePinnedToCore(serialInitTask, "ser", 4096, xTaskGetCurrentTaskHandle(), 3, nullptr, 0);
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     Serial.printf("psram size:%lu free:%lu largest:%lu\n", (unsigned long)ESP.getPsramSize(), (unsigned long)ESP.getFreePsram(), (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
     g_cpuMHz = getCpuFrequencyMhz();
     Serial.printf("dbg boot reset_reason=%d cpu_mhz=%lu heap=%lu\n", (int)esp_reset_reason(), (unsigned long)g_cpuMHz,
                   (unsigned long)ESP.getFreeHeap());
+#ifdef CONT_MODE
+    contAlloc();
+#endif
     if (!stageAlloc()) Serial.printf("dbg stage disabled free=%lu largest_internal=%lu\n", (unsigned long)ESP.getFreeHeap(),
                                      (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-    else Serial.printf("dbg stage ready max=%lu\n", (unsigned long)kStageMax);
+    else Serial.printf("dbg stage ready max=%lu\n", (unsigned long)g_stageCap);
     for (uint32_t r = 0; r < kDec; r++) {
         float th = 2.0f * (float)M_PI * (float)r / (float)kMixN;
         g_ec[r] = cosf(th);
@@ -5013,6 +5512,12 @@ void setup() {
         Serial.println("decode task failed");
         return;
     }
+#ifdef CONT_MODE
+    if (xTaskCreatePinnedToCore(blockTask, "blk", 6144, nullptr, 5, nullptr, kDecCore) != pdPASS) {
+        Serial.println("block task failed");
+        return;
+    }
+#endif
     Serial.printf("dbg heap_after_init=%lu largest=%lu\n", (unsigned long)ESP.getFreeHeap(),
                   (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     Serial.printf("rx ready sf=%u bw=%.0f lo_mhz=%lu ldro=%d burst=%lu samples at %.0f MS/s\n",
@@ -5052,6 +5557,12 @@ void loop() {
         return;
     }
     pollSerial();
+#ifdef CONT_MODE
+    if (g_capWant) {
+        capRun();
+        return;
+    }
+#endif
     if (g_capReqN) {
         uint32_t n = g_capReqN;
         g_capReqN = 0;
