@@ -105,6 +105,7 @@ inline uint8_t whiteNext(uint8_t x) {
 }
 
 inline uint16_t payloadCrc(const uint8_t* p, unsigned n) {
+    if (!p || n == 0) return 0;
     uint16_t crc = 0;
     for (unsigned j = 0; j + 2 < n; j++) {
         crc ^= (uint16_t)p[j] << 8;
@@ -3068,10 +3069,27 @@ struct RawMeta {
     float rssi, snr, fc, ts;
 };
 
+static bool replayLineEnd(const char* s, int pos) {
+    if (pos < 0) return false;
+    while (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n') pos++;
+    return s[pos] == 0;
+}
+
+static int replayHexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool replayFinite(float x) { return isfinite((double)x); }
+
 int replayMain(const char* path) {
     FILE* f = fopen(path, "r");
     if (!f) { printf("REPLAY_ERROR open=%s\n", path); return 1; }
     static lb::Burst b[kCap];
+    static bool bSeen[kCap] = {};
+    static bool qSeen[kCap] = {};
     iqAlloc();
     dcInit();
     detReset();
@@ -3079,44 +3097,90 @@ int replayMain(const char* path) {
     g_res = nullptr;
     char line[1024];
     RawMeta meta = {};
-    unsigned long nb = 0, nq = 0, count = 0;
+    unsigned long nb = 0, nq = 0, count = 0, errors = 0;
     bool have = false;
     while (fgets(line, sizeof(line), f)) {
         if (!strncmp(line, "RAW_BEGIN", 9)) {
+            if (have) {
+                printf("REPLAY_ERROR duplicate_begin\n");
+                errors++;
+            }
             have = true;
             nb = nq = 0;
-            int fields = sscanf(line, "RAW_BEGIN id=%lu n=%lu iqN=%lu ok=%d header=%d pass=%lu rssi=%f snr=%f gain=%d fc=%f stage=%lu ts=%f",
-                                &meta.id, &meta.n, &meta.iqN, &meta.ok, &meta.header, &meta.pass,
-                                &meta.rssi, &meta.snr, &meta.gain, &meta.fc, &meta.stage, &meta.ts);
-            if (fields != 12) { printf("REPLAY_ERROR header fields=%d\n", fields); have = false; }
+            memset(bSeen, 0, sizeof(bSeen));
+            memset(qSeen, 0, sizeof(qSeen));
+            RawMeta next = {};
+            int used = -1;
+            int fields = sscanf(line, "RAW_BEGIN id=%lu n=%lu iqN=%lu ok=%d header=%d pass=%lu rssi=%f snr=%f gain=%d fc=%f stage=%lu ts=%f%n",
+                                &next.id, &next.n, &next.iqN, &next.ok, &next.header, &next.pass,
+                                &next.rssi, &next.snr, &next.gain, &next.fc, &next.stage, &next.ts, &used);
+            if (fields != 12 || !replayLineEnd(line, used) || next.n == 0 || next.iqN == 0 ||
+                next.n > kCap || next.iqN > kCap || !replayFinite(next.rssi) || !replayFinite(next.snr) ||
+                !replayFinite(next.fc) || !replayFinite(next.ts)) {
+                printf("REPLAY_ERROR header fields=%d\n", fields);
+                errors++;
+                have = false;
+                continue;
+            }
+            meta = next;
             continue;
         }
         if (!strncmp(line, "B,", 2)) {
+            if (!have) continue;
             unsigned long idx;
             float t, freq, p;
-            if (have && sscanf(line, "B,%lu,%f,%f,%f", &idx, &t, &freq, &p) == 4 && idx < meta.n) {
-                b[idx].t = t; b[idx].f = freq; b[idx].p = p; nb++;
+            int used = -1;
+            bool valid = sscanf(line, "B,%lu,%f,%f,%f%n", &idx, &t, &freq, &p, &used) == 4 &&
+                         replayLineEnd(line, used) && idx < meta.n && !bSeen[idx] &&
+                         replayFinite(t) && replayFinite(freq) && replayFinite(p);
+            if (!valid) {
+                printf("REPLAY_ERROR burst\n");
+                errors++;
+                have = false;
+                continue;
             }
+            b[idx].t = t; b[idx].f = freq; b[idx].p = p;
+            bSeen[idx] = true;
+            nb++;
             continue;
         }
         if (!strncmp(line, "Q,", 2)) {
+            if (!have) continue;
             unsigned long idx;
             float scale;
             char hex[256];
-            if (have && sscanf(line, "Q,%lu,%f,%255s", &idx, &scale, hex) == 3 && idx < meta.iqN) {
-                g_iq[0][idx].scale = scale;
-                for (int j = 0; j < 2 * kGroups; j++) {
-                    unsigned x = 0;
-                    if (sscanf(hex + 2 * j, "%2x", &x) == 1) g_iq[0][idx].v[j] = (int8_t)x;
-                }
-                nq++;
+            int used = -1;
+            bool valid = sscanf(line, "Q,%lu,%f,%255s%n", &idx, &scale, hex, &used) == 3 &&
+                         replayLineEnd(line, used) && idx < meta.iqN && !qSeen[idx] && replayFinite(scale) &&
+                         strlen(hex) == 4 * kGroups;
+            for (uint32_t j = 0; valid && j < 4 * kGroups; j++) valid = replayHexDigit(hex[j]) >= 0;
+            if (!valid) {
+                printf("REPLAY_ERROR iq\n");
+                errors++;
+                have = false;
+                continue;
             }
+            for (uint32_t j = 0; j < 2 * kGroups; j++) {
+                int hi = replayHexDigit(hex[2 * j]);
+                int lo = replayHexDigit(hex[2 * j + 1]);
+                g_iq[0][idx].v[j] = (int8_t)((hi << 4) | lo);
+            }
+            g_iq[0][idx].scale = scale;
+            qSeen[idx] = true;
+            nq++;
             continue;
         }
         if (!strncmp(line, "RAW_END", 7)) {
+            if (!replayLineEnd(line, 7)) {
+                printf("REPLAY_ERROR end\n");
+                errors++;
+                have = false;
+                continue;
+            }
             if (!have) continue;
-            if (meta.n > kCap || meta.iqN > kCap || nb != meta.n || nq != meta.iqN) {
+            if (nb != meta.n || nq != meta.iqN) {
                 printf("REPLAY_ERROR id=%lu n=%lu iqN=%lu nb=%lu nq=%lu\n", meta.id, meta.n, meta.iqN, nb, nq);
+                errors++;
                 have = false;
                 continue;
             }
@@ -3137,9 +3201,13 @@ int replayMain(const char* path) {
             have = false;
         }
     }
+    if (have) {
+        printf("REPLAY_ERROR missing_end id=%lu\n", meta.id);
+        errors++;
+    }
     fclose(f);
     printf("REPLAY_DONE count=%lu\n", count);
-    return 0;
+    return errors ? 1 : 0;
 }
 
 int main(int c,char**v){
@@ -3190,4 +3258,5 @@ int main(int c,char**v){
         if(d && !memcmp(g_res->payload,msg,38)) ok++;
     }
     printf("noise=%.2f snr=%.1f detected=%d/%d decoded=%d false=%d per %ld idle bursts sync_us=%.0f dc_us=%.0f\n",noise,-20*log10(noise),trig,trials,ok,fa,idle,tS/(trig?trig:1),tD/(trig?trig:1));
+    return 0;
 }
