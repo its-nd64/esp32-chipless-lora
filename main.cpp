@@ -977,15 +977,6 @@ double g_procSum = 0;
 uint32_t g_procN = 0;
 uint32_t g_framesOk = 0;
 uint32_t g_framesBad = 0;
-uint32_t g_headerFail = 0;
-uint32_t g_payloadFail = 0;
-uint32_t g_captureGaps = 0;
-uint32_t g_stageUs = 0;
-uint32_t g_stageCopyUs = 0;
-uint32_t g_syncUs = 0;
-uint32_t g_dcUs = 0;
-uint32_t g_decodeUs = 0;
-uint32_t g_decodeMaxUs = 0;
 uint32_t g_capFail = 0;
 uint32_t g_lastStatus = 0;
 uint32_t g_lastFailMsg = 0;
@@ -3604,13 +3595,12 @@ bool corrSync(const Job& jb, lb::Result* r) {
     return true;
 }
 
-void pfPrint(uint32_t totalUs) {
+void pfPrint() {
     float k = 1.0f / ((float)g_cpuMHz * 1000.0f);
-    Serial.printf("prof det=%.2f coarse=%.2f fine=%.2f pre=%.2f mix=%.2f fft=%.2f cand=%.2f llr=%.2f soft=%.2f hard=%.2f pass=%lu sym=%lu burst=%lu stage=%lu stage_us=%lu total_us=%lu decode_max_us=%lu\n",
+    Serial.printf("prof det=%.2f coarse=%.2f fine=%.2f pre=%.2f mix=%.2f fft=%.2f cand=%.2f llr=%.2f soft=%.2f hard=%.2f pass=%lu sym=%lu burst=%lu\n",
                   g_pf[kPfDet] * k, g_pf[kPfCoarse] * k, g_pf[kPfFine] * k, g_pf[kPfPre] * k, g_pf[kPfMix] * k, g_pf[kPfFft] * k,
                   g_pf[kPfCand] * k, g_pf[kPfLlr] * k, g_pf[kPfSoft] * k, g_pf[kPfHard] * k,
-                  (unsigned long)g_pfPass, (unsigned long)g_pfSym, (unsigned long)g_pfBurst, (unsigned long)g_stageN,
-                  (unsigned long)g_stageCopyUs, (unsigned long)totalUs, (unsigned long)g_decodeMaxUs);
+                  (unsigned long)g_pfPass, (unsigned long)g_pfSym, (unsigned long)g_pfBurst);
 }
 
 bool runDecoders(const Job& jb, float* syncMs, float* dcMs) {
@@ -3619,15 +3609,11 @@ bool runDecoders(const Job& jb, float* syncMs, float* dcMs) {
     *syncMs = 0;
     *dcMs = 0;
     g_stageN = 0;
-    g_stageCopyUs = 0;
     if (g_stageB && (uint32_t)n == jb.iqN && jb.iqN >= 16 && jb.iqN <= kStageMax && (!g_det || jb.iqN >= 2 * kDetWin)) {
-        uint32_t stageStart = micros();
         memcpy(g_stageB, jb.b, jb.iqN * sizeof(lb::Burst));
         memcpy(g_stageIQ, g_iq[jb.iqBank], jb.iqN * sizeof(IqRec));
-        g_stageCopyUs = micros() - stageStart;
         g_stageN = jb.iqN;
     }
-    g_stageUs += g_stageCopyUs;
     Job sj = jb;
     if (g_stageN) sj.b = g_stageB;
     if (g_det) {
@@ -3664,9 +3650,7 @@ bool runDecoders(const Job& jb, float* syncMs, float* dcMs) {
                           (unsigned long)g_cmpBoth, (unsigned long)g_cmpOld, (unsigned long)g_cmpDc, (unsigned long)g_cmpNone);
         }
     } else if (!ok && g_dcMode == 2) {
-        uint32_t fallbackStart = micros();
         ok = lb::decodeFrame(sj.b, n, sj.thr, g_prm, g_res, g_scratch);
-        *dcMs += (float)(micros() - fallbackStart) / 1000.0f;
     }
     return ok;
 }
@@ -3687,11 +3671,7 @@ void decodeJob(const Job& jb) {
     g_pfPass = g_pfSym = g_pfBurst = 0;
     bool ok = runDecoders(jb, &syncMs, &dcMs);
     uint32_t dt = micros() - t0;
-    g_syncUs += (uint32_t)(syncMs * 1000.0f);
-    g_dcUs += (uint32_t)(dcMs * 1000.0f);
-    g_decodeUs += dt;
-    if (dt > g_decodeMaxUs) g_decodeMaxUs = dt;
-    if (g_det) pfPrint(dt);
+    if (g_det) pfPrint();
     if (g_res->headerOk) g_hdrOk++;
     if (g_res->headerOk && g_res->fcHz != 0.0f) g_fc = g_fc == 0.0f ? g_res->fcHz : 0.8f * g_fc + 0.2f * g_res->fcHz;
     if (!g_terse) {
@@ -3822,14 +3802,10 @@ void decodeJob(const Job& jb) {
             char nb[24];
             memcpy(nb, g_res->payload + 5, g_res->header.length - 5);
             nb[g_res->header.length - 5] = 0;
-            uint32_t nextN = strtoul(nb, nullptr, 10);
-            if (g_haveN && nextN > g_lastN + 1) g_captureGaps += nextN - g_lastN - 1;
-            g_lastN = nextN;
+            g_lastN = strtoul(nb, nullptr, 10);
             g_haveN = true;
         }
     } else {
-        if (g_res->headerOk) g_payloadFail++;
-        else g_headerFail++;
         g_framesBad++;
         Serial.printf("rx tel rssi=%.1f rssi_pk=%.1f noise=%.1f snr=%.1f gain=%d\n", rssi, rssiPk, nfl, snr, jb.gain);
         Serial.printf("rx fail header=%d len=%u cr=%u crc=%d corrected=%u bursts=%lu syms=%d era=%d decode_ms=%.1f", (int)g_res->headerOk,
@@ -3887,16 +3863,6 @@ void zeroStats() {
     g_framesOk = 0;
     g_framesBad = 0;
     g_hdrOk = 0;
-    g_headerFail = 0;
-    g_payloadFail = 0;
-    g_captureGaps = 0;
-    g_stageUs = 0;
-    g_stageCopyUs = 0;
-    g_syncUs = 0;
-    g_dcUs = 0;
-    g_decodeUs = 0;
-    g_decodeMaxUs = 0;
-    g_haveN = false;
     g_drops = 0;
     g_cmpBoth = g_cmpOld = g_cmpDc = g_cmpNone = 0;
     Serial.println("dbg cmd stats zeroed");
@@ -4279,10 +4245,6 @@ void printStatus(bool full) {
                       (unsigned long)g_capFail, (unsigned long)g_nN, g_nMean, g_nN > 1 ? sqrt(g_nM2 / (g_nN - 1)) : 0.0,
                       g_nN ? g_pSum / g_nN : 0.0, (unsigned long)g_shortFrames, (unsigned long)g_falseTrig, (unsigned long)g_capEnds,
                       (unsigned long)g_hdrOk, (unsigned long)ESP.getFreeHeap(), (int)g_state, (unsigned long)g_drops);
-        Serial.printf("dbg counters header_fail=%lu payload_fail=%lu capture_gaps=%lu stage_us=%lu sync_us=%lu dc_us=%lu decode_us=%lu decode_max_us=%lu\n",
-                      (unsigned long)g_headerFail, (unsigned long)g_payloadFail, (unsigned long)g_captureGaps,
-                      (unsigned long)g_stageUs, (unsigned long)g_syncUs, (unsigned long)g_dcUs,
-                      (unsigned long)g_decodeUs, (unsigned long)g_decodeMaxUs);
         Serial.printf("dbg errstats n=%lu mean=%.3f rms=%.3f hist[-5..5]=", (unsigned long)g_errCnt, g_errCnt ? g_errSum / g_errCnt : 0.0,
                       g_errCnt ? sqrt(g_errSq / g_errCnt) : 0.0);
         for (int i = 0; i < 11; i++) Serial.printf("%s%lu", i ? "," : "", (unsigned long)g_errHist[i]);
