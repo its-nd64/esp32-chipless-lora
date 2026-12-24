@@ -186,12 +186,12 @@ bool fail(const char* msg) {
     return false;
 }
 
-#include "tx/pll.h"
-#include "tx/carrier.h"
-#include "tx/player.h"
-#include "tx/table.h"
-#include "tx/chirp.h"
-#include "tx/modes.h"
+#include "pll.h"
+#include "carrier.h"
+#include "player.h"
+#include "table.h"
+#include "chirp.h"
+#include "modes.h"
 unsigned grayInv(unsigned x) {
     unsigned b = x;
     for (unsigned k = 1; (x >> k); k++) b ^= x >> k;
@@ -282,7 +282,7 @@ float s_lateMaxAll = 0;
 double s_wallErrSum = 0;
 uint32_t s_wallErrN = 0;
 
-#include "tx/console.h"
+#include "console.h"
 }
 }
 
