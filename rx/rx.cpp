@@ -33,16 +33,16 @@
 #include "stddef.h"
 #include "stdint.h"
 #include "string.h"
-#include "rx/legacy_decoder.h"
-#include "rx/config.h"
-#include "rx/radio.h"
-#include "rx/estimator.h"
-#include "rx/dechirp.h"
-#include "rx/fft32.h"
-#include "rx/detect.h"
-#include "rx/sync.h"
-#include "rx/state.h"
-#include "rx/continuous.h"
+#include "legacy_decoder.h"
+#include "config.h"
+#include "radio.h"
+#include "estimator.h"
+#include "dechirp.h"
+#include "fft32.h"
+#include "detect.h"
+#include "sync.h"
+#include "state.h"
+#include "continuous.h"
 
 void printInfo() {
     Serial.printf("dbg info sf=%u bw=%.0f pre=%u sync=%u/%u ldro=%d fs=%.0f burstN=%lu dec=%lu groups=%lu decrate=%.0f lo_mhz=%lu\n",
@@ -136,8 +136,8 @@ FftJob g_fftJob[2];
 volatile bool g_fftBusy = false;
 uint32_t g_fftTestN = 2000;
 
-#include "rx/selftest.h"
-#include "rx/console.h"
+#include "selftest.h"
+#include "console.h"
 }
 
 void serialInitTask(void* done) {
